@@ -1,0 +1,230 @@
+---
+title: Embedded devices
+description: Pair a microcontroller with MicroPython or C++.
+icon: Cpu
+---
+
+A microcontroller, such as an ESP32, can be an authorized device. It needs only three things:
+
+- An HTTPS connection to the device app.
+- Storage that survives a restart, for one cookie.
+- A way to enter the code, such as a keypad, a barcode reader or the serial port.
+
+You do not need to change the server. Set up the [two plugins](/auth-plugins/docs/authorized-device/setup#setup) first.
+
+## The requests
+
+These are the endpoints of the device app. The examples on this page use the default path, `/api/auth`.
+
+| Request | Body | Response |
+| --- | --- | --- |
+| `POST /api/auth/device/redeem` | `{"code":"K3T9QX2M"}` | The device, and a `Set-Cookie` header |
+| `GET /api/auth/device/get` | | The device, or `null` |
+| `POST /api/auth/device/disconnect` | | `{"success":true}` |
+
+To try them from your computer, use curl:
+
+```bash
+curl https://example.com/api/auth/device/redeem \
+  -c device.cookies \
+  -H "Origin: https://example.com" \
+  -H "Content-Type: application/json" \
+  -d '{"code":"K3T9QX2M"}'
+
+curl https://example.com/api/auth/device/get -b device.cookies
+```
+
+## A complete program
+
+Both programs do the same:
+
+1. They ask for the code on the serial port, and redeem it.
+2. They store the cookie, so that the device stays paired after a restart.
+3. They read the device every minute.
+4. If the answer is `null`, they delete the cookie and ask for a new code.
+
+Change the URL, the certificate and the Wi-Fi network to yours.
+
+```python tab="MicroPython" tab-group="language"
+import os
+import time
+
+import requests
+
+URL = "https://example.com"  # the device app
+CA = "/ca.pem"  # the root certificate of its domain
+COOKIE = "/device.cookie"
+
+
+def load():
+    try:
+        with open(COOKIE) as file:
+            return file.read()
+    except OSError:
+        return None
+
+
+def keep_cookie(line, headers):
+    name, value = str(line, "utf-8").split(":", 1)
+    if name.lower() == "set-cookie" and ".device=" in value:
+        headers["cookie"] = value.split(";")[0].strip()
+
+
+def call(method, path, cookie=None, body=None):
+    headers = {"Origin": URL}
+    if cookie:
+        headers["Cookie"] = cookie
+    return requests.request(
+        method,
+        URL + "/api/auth/device/" + path,
+        headers=headers,
+        json=body,
+        parse_headers=keep_cookie,
+        timeout=10,
+        verify=CA,
+    )
+
+
+def pair(code):
+    response = call("POST", "redeem", body={"code": code})
+    answer = response.json()
+    if response.status_code != 200:
+        print(answer.get("message"))
+        return None
+    cookie = response.headers["cookie"]
+    with open(COOKIE, "w") as file:
+        file.write(cookie)
+    return cookie
+
+
+def read(cookie):
+    response = call("GET", "get", cookie)
+    if response.status_code != 200:
+        raise OSError("The server answered %d" % response.status_code)
+    return response.json()  # None if the device was revoked or it expired
+
+
+cookie = load()
+while True:
+    try:
+        if not cookie:
+            cookie = pair(input("Code: "))
+            continue
+        device = read(cookie)
+        if device is None:
+            os.remove(COOKIE)
+            cookie = None
+            continue
+        print("Paired as", device["label"])
+    except (OSError, ValueError) as error:
+        print("Try again later:", error)  # keep the cookie
+    time.sleep(60)
+```
+
+```cpp tab="C++ (Arduino, ESP32)"
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <WiFi.h>
+
+const String SERVER = "https://example.com";  // the device app
+// The root certificate of its domain
+const char* CA = R"(-----BEGIN CERTIFICATE-----
+...
+-----END CERTIFICATE-----
+)";
+
+Preferences storage;
+String cookie;
+
+// Returns the HTTP status, or a negative number if there is no connection.
+int call(const String& path, const String& body, String& answer, String& setCookie) {
+  HTTPClient http;
+  http.begin(SERVER + "/api/auth/device/" + path, CA);
+  const char* wanted[] = {"Set-Cookie"};
+  http.collectHeaders(wanted, 1);
+  http.addHeader("Origin", SERVER);
+  http.addHeader("Content-Type", "application/json");
+  if (cookie.length() > 0) http.addHeader("Cookie", cookie);
+
+  int status = body.length() > 0 ? http.POST(body) : http.GET();
+  if (status > 0) {
+    answer = http.getString();
+    setCookie = http.header("Set-Cookie");
+  }
+  http.end();
+  return status;
+}
+
+void pair(const String& code) {
+  String answer, setCookie;
+  int status = call("redeem", "{\"code\":\"" + code + "\"}", answer, setCookie);
+  int name = setCookie.indexOf(".device=");
+  if (status != 200 || name < 0) {
+    Serial.println("Not paired: " + answer);
+    return;
+  }
+  // From the start of the cookie to its first ";". A comma separates two cookies.
+  cookie = setCookie.substring(setCookie.lastIndexOf(',', name) + 1, setCookie.indexOf(';', name));
+  cookie.trim();
+  storage.putString("cookie", cookie);
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.setTimeout(60000);
+  WiFi.begin("your-network", "your-password");
+  while (WiFi.status() != WL_CONNECTED) delay(500);
+  storage.begin("device");
+  cookie = storage.getString("cookie", "");
+}
+
+void loop() {
+  if (cookie.length() == 0) {
+    Serial.println("Code:");
+    String code = Serial.readStringUntil('\n');
+    code.trim();
+    if (code.length() > 0) pair(code);
+    return;
+  }
+
+  String answer, setCookie;
+  int status = call("get", "", answer, setCookie);
+  if (status == 200 && answer == "null") {
+    // The device was revoked or it expired.
+    storage.remove("cookie");
+    cookie = "";
+    return;
+  }
+  // With any other error, keep the cookie and try again.
+  if (status == 200) Serial.println("Paired: " + answer);
+  delay(60000);
+}
+```
+
+For MicroPython, connect to the Wi-Fi network in `boot.py`, and install the `requests` library. The program needs a version of `requests` that has the `verify` parameter:
+
+```bash
+mpremote mip install requests
+```
+
+The C++ program uses only libraries that come with the ESP32 core for Arduino. To read the fields of the answer, such as `label`, add a JSON library.
+
+## Call your own endpoints
+
+Send the same cookie to your endpoints. On the server, [`getDevice`](/auth-plugins/docs/authorized-device/setup#get-the-device) reads it from the headers of the request. In MicroPython:
+
+```python
+requests.post(URL + "/check-in", headers={"Origin": URL, "Cookie": cookie}, verify=CA)
+```
+
+## Rules for the device
+
+- **Send the `Origin` header in every `POST`.** Its value is the URL of the device app. A browser sends it automatically, but a microcontroller does not. Without it, Better Auth refuses a `POST` that has a cookie, with the error `MISSING_OR_NULL_ORIGIN`.
+- **Store the full cookie, with its name.** The name changes with your configuration. For example, it starts with `__Secure-` when the app uses HTTPS. The programs look for `.device=`, which works unless you changed the name of this cookie.
+- **Delete the cookie only if the answer is `null`.** If the network or the server fails, keep the cookie and try again. If you delete it, someone must go to the device and pair it again.
+- **Check the certificate of the server.** Without the `verify` parameter, `requests` in MicroPython accepts any certificate. Someone on the same network could then steal the cookie.
+- **Protect the stored cookie.** Anyone who copies it can act as the device. If people can open the device, use flash encryption if your chip has it. If a device is stolen, revoke it.
+
+<Callout>
+  The certificate of a website changes often, but its root certificate lasts for years. Store the root certificate on the device, and plan how to update it.
+</Callout>

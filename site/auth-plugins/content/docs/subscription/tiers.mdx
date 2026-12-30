@@ -1,0 +1,84 @@
+---
+title: Tiers and rules
+description: Decide what each customer can do with match, which needs a case for every tier.
+icon: Layers
+---
+
+The examples on this page use these tiers:
+
+```ts title="tiers.ts"
+export const tiers = {
+  Free: () => ({ price: 0, limit: 15 }),
+  Pro: () => ({ price: 75, limit: 900 }),
+  Enterprise: () => ({ price: 150, included: 900 }),
+};
+```
+
+## Write rules with `match`
+
+A rule is a function that takes a `Tier` and returns an answer for your app. Call `tier.match` with one function for each tier. It runs the function of the customer's tier, and passes it the data of that tier:
+
+```ts title="rules.ts"
+import type { Tier } from "./auth";
+
+export const canIssue = (tier: Tier, issued: number) =>
+  tier.match({
+    Free: (free) => issued < free.limit,
+    Pro: (pro) => issued < pro.limit,
+    Enterprise: () => true,
+  });
+
+/** Documents to bill on top of the price. */
+export const extraDocuments = (tier: Tier, issued: number) =>
+  tier.match({
+    Free: () => 0,
+    Pro: () => 0,
+    Enterprise: (enterprise) => Math.max(0, issued - enterprise.included),
+  });
+```
+
+Each case receives only the fields of its own tier. `Enterprise` has `included` but no `limit`, so reading `limit` in the `Enterprise` case does not compile.
+
+## A tier is not a string
+
+Many apps store the plan as a string and compare it wherever they need it:
+
+```ts
+function canIssue(plan: string, issued: number) {
+  if (plan === "pro") return issued < 900;
+  return issued < 15; // free
+}
+```
+
+This code works while the only plans are free and pro. When you add an enterprise plan, `plan === "pro"` is false for enterprise customers, so they get the limit of the free plan. TypeScript reports no error, because any string is a valid `plan`.
+
+`match` prevents this, because it has no default case. If you add a `Team` tier, every `match` without a `Team` case fails to compile, and the compiler errors show you each rule to update.
+
+If you only need the name of the tier, for example to show it, read `_tag`:
+
+```ts
+tier._tag; // "Free" | "Pro" | "Enterprise"
+```
+
+## Where to put data and rules
+
+Put the data of a tier in `tiers.ts`: its price, its limits, its name in your app. Put what your app decides with that data in `rules.ts`. With every rule in one file, you see everything a tier changes in your app, and [every decision is fully typed](/auth-plugins/docs/subscription#every-decision-is-fully-typed). For example, add the message to show before a customer cancels:
+
+```ts title="rules.ts"
+export const cancelMessage = (tier: Tier) =>
+  tier.match({
+    Free: () => "There is nothing to cancel",
+    Pro: (pro) => `You will go back to 15 documents a month, from ${pro.limit}`,
+    Enterprise: () => "Write to us, and we will close your contract",
+  });
+```
+
+## Change your tiers later
+
+The database stores only the name of the tier, such as `Pro`. The fields come from `tiers.ts` every time you read the subscription. If you change a limit and deploy, the new limit applies to every customer on that tier.
+
+<Callout type="warn">
+  If you rename or remove a tier, update the stored rows too. While a row has a name that is not in `tiers`, `getSubscription` fails with `UNKNOWN_TIER`, and so does cancelling at your payment provider. The plugin does not use the `default` tier in this case, because that would take a paid tier away from a customer without telling you.
+</Callout>
+
+`match` is built on TypeScript discriminated unions. To use the same technique for other data, read [Tagged Everything](https://d4ario0.github.io/cerojs/docs/tagged-everything).

@@ -1,0 +1,12 @@
+{
+  "title": "Subscription",
+  "defaultOpen": true,
+  "pages": [
+    "setup",
+    "tiers",
+    "configuration",
+    "webhooks",
+    "cron",
+    "reference"
+  ]
+}

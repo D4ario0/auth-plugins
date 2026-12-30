@@ -1,0 +1,283 @@
+---
+title: Charge saved cards yourself
+description: Renew subscriptions from a cron job, when your payment provider does not renew them.
+icon: Clock
+---
+
+<Callout type="warn">
+  If your payment provider renews subscriptions for you, as Stripe Billing and Polar do, do not use this page. Use [webhooks](/auth-plugins/docs/subscription/webhooks). If you use both, your customers are charged twice.
+</Callout>
+
+Some payment providers only save a card and charge it when you ask. They have no products or subscriptions. In that case, your `tiers` define the price, and a cron job on your server charges each customer when their next payment is due.
+
+This example uses Stripe payments without Stripe Billing. To use another provider, replace `charge.ts`.
+
+```npm
+npm i stripe
+```
+
+## 1. Set the price of each tier
+
+Add the price as a field of each paid tier:
+
+```ts title="tiers.ts"
+export const tiers = {
+  Free: () => ({ limit: 15 }),
+  Pro: () => ({ price: 75, limit: 900 }),
+  Enterprise: () => ({ price: 150, included: 900 }),
+};
+```
+
+Then write two rules with `match`. `amountDue` returns how much to charge, and `graceDays` returns how long a customer keeps the tier after a declined payment:
+
+```ts title="billing-rules.ts"
+import type { Tier } from "./auth";
+
+/** What to charge for a cycle, in cents. `null` is nothing. */
+export const amountDue = (tier: Tier) =>
+  tier.match({
+    Free: () => null,
+    Pro: (pro) => pro.price * 100,
+    Enterprise: (enterprise) => enterprise.price * 100,
+  });
+
+/** How long they keep the tier while their card is declined. */
+export const graceDays = (tier: Tier) =>
+  tier.match({
+    Free: () => 0,
+    Pro: () => 7,
+    Enterprise: () => 30, // someone calls them first
+  });
+```
+
+- Each case reads the price from its own tier. `Free` has no `price` field, so reading it in the `Free` case does not compile.
+- If you add a `Team` tier, both rules fail to compile until you add its price and its grace period.
+- `amountDue` returns the same price for every billing cycle. If you sell a tier both monthly and yearly, pass `row.modality` to the rule and return a price for each.
+
+## 2. Store the saved card
+
+To charge a card, Stripe needs the id of the customer and the id of the payment method. Add a column for each. Set `cancel: false`, because Stripe has no subscription to cancel:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { subscription } from "@d4ario0/auth-plugins/subscription";
+import { tiers } from "./tiers";
+
+export const auth = betterAuth({
+  plugins: [
+    subscription({
+      default: "Free",
+      timeZone: "Europe/Madrid",
+      tiers,
+      providers: { stripe: { cancel: false } },
+      schema: {
+        subscription: {
+          additionalFields: {
+            customerId: { type: "string", required: false, returned: false },
+            cardId: { type: "string", required: false, returned: false },
+          },
+        },
+      },
+    }),
+  ],
+});
+
+export type Tier = typeof auth.$Infer.Tier;
+export type Row = typeof auth.$Infer.SubscriptionRow;
+```
+
+When a customer subscribes, [save their card with Stripe](https://docs.stripe.com/payments/save-and-reuse) and ask for their consent to charge it later. Then call `createSubscription` with `customerId`, `cardId` and `paymentProvider: "stripe"`. If the customer subscribed before, they already have a row. Call `updateSubscription` instead, and also send `tier`, `modality`, `startsAt`, `endsAt`, `nextBillingDate`, `status` and `autorenew`.
+
+## 3. Charge the card
+
+`charge` receives an amount and charges the saved card. It does not depend on your tiers:
+
+```ts title="charge.ts"
+import Stripe from "stripe";
+import type { Row } from "./auth";
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
+
+/** `false` is a declined card. Anything else that goes wrong throws. */
+export async function charge(row: Row, amount: number, idempotencyKey: string): Promise<boolean> {
+  if (!row.customerId || !row.cardId) throw new Error(`${row.id} has no card`);
+  try {
+    const payment = await stripe.paymentIntents.create(
+      {
+        amount,
+        currency: "eur",
+        customer: row.customerId,
+        payment_method: row.cardId,
+        allowed_payment_method_types: ["card"],
+        off_session: true, // they are not here to confirm it
+        confirm: true,
+      },
+      { idempotencyKey },
+    );
+    if (payment.status === "succeeded") return true;
+    throw new Error(`payment ${payment.id} is ${payment.status}`);
+  } catch (error) {
+    if (error instanceof Stripe.errors.StripeCardError) return false;
+    throw error;
+  }
+}
+```
+
+<Callout type="warn">
+  Return `false` only when the card was declined. If the payment is pending or the request timed out, the customer may have been charged, so throw an error. The next run then sends the same idempotency key, and Stripe does not charge the card again.
+</Callout>
+
+## 4. Renew the subscriptions that are due
+
+`renew` finds every subscription whose `nextBillingDate` has passed, and charges it. Each row stores the name of its tier, so use `defineTiers` to create the tier and pass it to your rules:
+
+```ts title="renew.ts"
+import { cycleEnd, defineTiers, toDate, toZoned } from "@d4ario0/auth-plugins/subscription";
+import { auth, type Row } from "./auth";
+import { amountDue, graceDays } from "./billing-rules";
+import { charge } from "./charge";
+import { tiers } from "./tiers";
+
+const ZONE = "Europe/Madrid"; // the `timeZone` of the plugin
+const makeTier = defineTiers(tiers);
+
+export async function renew() {
+  const due = await auth.api.listSubscriptions({
+    query: {
+      paymentProvider: "stripe",
+      autorenew: true,
+      nextBillingDate: { before: new Date() },
+    },
+  });
+  for (const row of due) {
+    try {
+      await renewOne(row);
+    } catch (error) {
+      // One that fails does not stop the rest. It is still due on the next run.
+      console.error("renewal failed", row.id, error);
+    }
+  }
+}
+
+async function renewOne(row: Row) {
+  const { id, referenceId, startsAt, endsAt, nextBillingDate, modality } = row;
+  if (!endsAt || !nextBillingDate) return;
+  const tier = makeTier(row.tier);
+  if (!tier) throw new Error(`there is no tier ${row.tier}`);
+
+  const amount = amountDue(tier);
+  // The same attempt always has the same key.
+  const key = `${id}:${nextBillingDate.toISOString()}`;
+  if (amount === null || (await charge(row, amount, key))) {
+    const next = toDate(cycleEnd(toZoned(startsAt, ZONE), modality, toZoned(endsAt, ZONE)));
+    return auth.api.updateSubscription({
+      body: { referenceId, status: "Active", endsAt: next, nextBillingDate: next },
+    });
+  }
+
+  const now = Temporal.Now.zonedDateTimeISO(ZONE);
+  const lastDay = toZoned(endsAt, ZONE).add({ days: graceDays(tier) });
+  return auth.api.updateSubscription({
+    body:
+      Temporal.ZonedDateTime.compare(now, lastDay) >= 0
+        ? { referenceId, status: "Cancelled", autorenew: false }
+        : {
+            referenceId,
+            status: "ActionRequired",
+            nextBillingDate: toDate(now.add({ days: 1 })),
+          },
+  });
+}
+```
+
+| Result of the charge | What `renew` does |
+| --- | --- |
+| The card was charged, or there is nothing to charge | Moves `endsAt` and `nextBillingDate` to the end of the next billing cycle |
+| The card was declined, within the grace period | Sets `status` to `ActionRequired` and tries again after one day. The customer keeps the tier |
+| The card was declined, after the grace period | Sets `status` to `Cancelled` and `autorenew` to `false`. The customer goes back to the `default` tier |
+| `charge` threw an error | Changes nothing. The next run tries again |
+
+`renew` skips customers who cancelled, because their `autorenew` is `false`. They go back to the `default` tier when `endsAt` passes, without a cron job.
+
+Each run processes up to 100 subscriptions, oldest first. The next run processes the rest. To process more in each run, pass a higher `limit` to `listSubscriptions`.
+
+## 5. Schedule the job
+
+Run `renew` every hour. On a Node.js server, use the [`cron`](https://www.npmjs.com/package/cron) package. On Cloudflare Workers, use a [`scheduled` handler](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/):
+
+```ts tab="Node" title="cron.ts"
+// npm i cron
+import { CronJob } from "cron";
+import { renew } from "./renew";
+
+CronJob.from({
+  cronTime: "0 * * * *",
+  onTick: renew,
+  waitForCompletion: true, // a slow run does not overlap the next
+  errorHandler: (error) => console.error("renew failed", error),
+  start: true,
+});
+```
+
+```ts tab="Cloudflare Workers" title="worker.ts"
+import { auth } from "./auth";
+import { renew } from "./renew";
+
+export default {
+  fetch: (request) => auth.handler(request),
+  async scheduled() {
+    await renew();
+  },
+} satisfies ExportedHandler;
+```
+
+**On Node.js,** import `cron.ts` in the file that starts your server. If you run several instances of the server, import it in only one.
+
+**On Cloudflare Workers,** add the schedule to your Wrangler configuration:
+
+```jsonc title="wrangler.jsonc"
+{
+  "triggers": { "crons": ["0 * * * *"] }
+}
+```
+
+To test the handler, start `wrangler dev` and send this request:
+
+```sh
+curl "http://localhost:8787/cdn-cgi/local/scheduled?format=json"
+```
+
+<Callout type="warn">
+  Do not run the job only once a day. If a charge succeeds but the update of your database fails, the next run sends the same charge again. The idempotency key prevents a second charge, but Stripe can [delete keys after 24 hours](https://docs.stripe.com/api/idempotent_requests). An hourly job retries many times before that. If your database is unavailable for a day or more, stop the job and check your payments in Stripe before you start it again.
+</Callout>
+
+## Send a reminder before a charge
+
+To find the subscriptions that renew in three days, filter `nextBillingDate` by a range:
+
+```ts title="remind.ts"
+import { auth } from "./auth";
+
+export async function renewSoon() {
+  const today = Temporal.Now.zonedDateTimeISO("Europe/Madrid").startOfDay();
+  const day = (days: number) => new Date(today.add({ days }).epochMilliseconds);
+  return auth.api.listSubscriptions({
+    query: { autorenew: true, nextBillingDate: { after: day(3), before: day(4) } },
+  });
+}
+```
+
+Run it once a day, for example with the schedule `0 9 * * *`. The range includes `after` and excludes `before`, so each customer is found on one day only.
+
+On Cloudflare Workers, every schedule calls the same `scheduled` handler. Read `controller.cron` to know which schedule started it.
+
+## How billing dates are calculated
+
+`cycleEnd` counts every cycle from `startsAt`, so the billing day stays the same. If you added one month to the previous `endsAt` instead, a short month would change the billing day permanently:
+
+| Subscription started on Jan 31 | 1st renewal | 2nd renewal | 3rd renewal |
+| --- | --- | --- | --- |
+| With `cycleEnd` | Feb 28 | Mar 31 | Apr 30 |
+| Adding one month to `endsAt` | Feb 28 | Mar 28 | Apr 28 |
+
+Every cycle ends at midnight in your `timeZone`, including when daylight saving time starts or ends.

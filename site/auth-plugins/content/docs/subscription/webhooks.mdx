@@ -1,0 +1,503 @@
+---
+title: Payment webhooks
+description: Keep subscriptions up to date with the events of your payment provider.
+icon: Webhook
+---
+
+Your payment provider sends an event to your server each time a subscription changes. In this guide, you create the endpoint that receives those events and saves the result.
+
+These steps work with any provider. To copy finished code, go to the [example with Stripe and Polar](#example-stripe-and-polar).
+
+## Configure your providers
+
+Take these tiers:
+
+```ts title="tiers.ts"
+export const tiers = {
+  Free: () => ({ price: 0, limit: 15 }),
+  Pro: () => ({ price: 75, limit: 900 }),
+  Enterprise: () => ({ price: 150, included: 900 }),
+};
+```
+
+Add each payment provider to `providers`. The key is the name that is stored in `paymentProvider`. `cancel` is the function that cancels a subscription at that provider. It receives the `tier`, so you can use `match` to do something different for each one:
+
+```ts title="auth-acme.ts"
+import { betterAuth } from "better-auth";
+import { subscription } from "@d4ario0/auth-plugins/subscription";
+import { acme } from "./acme";
+import { tiers } from "./tiers";
+
+export const auth = betterAuth({
+  plugins: [
+    subscription({
+      default: "Free",
+      timeZone: "Europe/Madrid",
+      tiers,
+      providers: {
+        acme: {
+          cancel: ({ externalId, tier }) =>
+            tier.match({
+              Free: () => undefined, // nothing to cancel there
+              Pro: () => acme.cancelAtPeriodEnd(externalId),
+              Enterprise: () => acme.askAccountManager(externalId),
+            }),
+          resume: ({ externalId }) => acme.undoCancel(externalId),
+        },
+      },
+    }),
+  ],
+});
+
+export type Tier = typeof auth.$Infer.Tier;
+```
+
+| Function | | When the plugin calls it |
+| --- | --- | --- |
+| `cancel` | Required | When a customer cancels. It must stop the renewal at the end of the paid period |
+| `resume` | Optional | When a customer resumes a subscription they cancelled. Without it, customers of this provider cannot resume |
+
+Both functions receive an object with:
+
+| | |
+| --- | --- |
+| `externalId` | The id of the subscription at the provider |
+| `tier` | The current tier, with its fields and `match` |
+| `subscription` | The stored row, including [your own columns](/auth-plugins/docs/subscription/configuration#schema) |
+| `user` | The user who made the request |
+
+If the function throws, the subscription does not change and the customer can try again. If it returns, the plugin updates `autorenew`. This is also true when your function does not call the provider, as in the `Free` case above.
+
+`cancel` is required because the plugin can only change your database. Without `cancel`, the provider would keep charging a customer who cancelled. For the same reason, the plugin rejects these subscriptions with `INVALID_PROVIDER`:
+
+- A `paymentProvider` that is not in `providers`.
+- An `externalId` without a `paymentProvider`.
+- A `paymentProvider` with a `cancel` function, but without an `externalId`.
+
+If your provider only charges saved cards and has no subscriptions to cancel, use `cancel: false`. See [Charge saved cards yourself](/auth-plugins/docs/subscription/cron).
+
+## Create one endpoint per provider
+
+Each provider signs and names its events differently, so give each one its own endpoint:
+
+```
+api/v1/payments/stripe.ts
+api/v1/payments/polar.ts
+```
+
+Every endpoint does the same three things:
+
+1. Verify the signature of the event.
+2. Ask the provider for the current state of the subscription.
+3. Save that state with `createSubscription` or `updateSubscription`.
+
+The third step is the same for every provider, so share it:
+
+```ts title="payments/save.ts"
+import { APIError } from "better-auth/api";
+import { auth } from "../auth";
+
+type Body = NonNullable<Parameters<typeof auth.api.createSubscription>[0]>["body"];
+
+export async function save(body: Body) {
+  const [row] = await auth.api.listSubscriptions({ query: { referenceId: body.referenceId } });
+  if (!row) {
+    try {
+      return await auth.api.createSubscription({ body });
+    } catch (error) {
+      // Two events arrived at once, and the other one created it.
+      if (error instanceof APIError && error.body?.code === "SUBSCRIPTION_EXISTS") return save(body);
+      throw error;
+    }
+  }
+
+  // They have another one running, maybe at another provider. Only one that renews replaces it:
+  // the rest are late events of the one they left.
+  const another = row.externalId !== null && row.externalId !== body.externalId;
+  const running = row.endsAt === null || row.endsAt > new Date();
+  if (another && running && !body.autorenew) return;
+
+  // The row stays after a subscription ends, so someone who comes back has one.
+  return auth.api.updateSubscription({ body });
+}
+```
+
+What to save depends on what happened at the provider:
+
+| What happened | What to save | Result |
+| --- | --- | --- |
+| The customer paid, changed tier or subscribed again | `status: "Active"`, `autorenew: true`, and `endsAt` set to the end of the paid period | They have the tier |
+| A payment failed, and the provider will retry it | `status: "ActionRequired"` | They keep the tier |
+| The customer cancelled, and the paid period has not ended | `autorenew: false` | They keep the tier until `endsAt` |
+| The subscription ended, or the provider stopped retrying | `status: "Cancelled"`, `autorenew: false`, and `endsAt` set to now | They go back to the `default` tier |
+
+<Callout type="warn">
+  Always handle the last case. While `autorenew` is `true`, a customer keeps the tier even after `endsAt`, because the plugin assumes that the renewal is late.
+</Callout>
+
+## Secure your endpoint
+
+- **Verify the signature.** Your endpoint is public, so anyone can send a request to it.
+- **Do not rely on the order of events.** Events can arrive late, more than once, or out of order. Read only the subscription id from the event, and ask the provider for the current state. The order then has no effect.
+- **Set [`referenceId`](/auth-plugins/docs/subscription#how-a-payment-finds-its-subscription) on your server.** If the browser could choose it, a user could change the subscription of another customer.
+
+## Cancel and resume
+
+`auth.api.cancelSubscription` and `authClient.subscription.cancel` do two things, in this order:
+
+1. Call the `cancel` function of the provider.
+2. Set `autorenew` to `false`.
+
+The customer keeps the tier until `endsAt`. If `endsAt` is `null` and the subscription has a `paymentProvider`, cancelling sets it to `nextBillingDate`, or to the end of the current billing cycle if that date is not in the future. Before `endsAt`, they can undo the cancellation with `resumeSubscription`, which calls the `resume` function of the provider and sets `autorenew` to `true`. The request fails with `RESUME_NOT_SUPPORTED` if the provider has no `resume` function, or if the subscription has no `paymentProvider`. Otherwise, a customer could resume a free trial that nobody charges, and keep the tier forever.
+
+**To cancel for a customer,** for example from an admin page, cancel the subscription at your provider first. Then call `updateSubscription` with `autorenew: false`. `updateSubscription` only writes to your database, and never calls the provider.
+
+<Callout>
+  If a customer cancels from two tabs at the same time, the plugin can call `cancel` and `afterCancel` twice. Your `cancel` function must accept a subscription that is already cancelled. In one tab, the client sends a single request for a double click.
+</Callout>
+
+### When the provider has stopped charging
+
+Some providers stop charging after several failed payments but keep the subscription open, such as `unpaid` in Stripe. The provider could charge that customer again later.
+
+The plugin recognizes this state when `status` is `ActionRequired`, `autorenew` is `false` and `endsAt` has passed. The customer is on the `default` tier, but can still cancel. Cancelling calls the provider and sets `status` to `Cancelled`.
+
+If a customer cancels while a payment is failing and `endsAt` has already passed, `status` is also set to `Cancelled`.
+
+## Delete an account with a subscription
+
+Deleting a user or organization also deletes its subscription from your database, but not from the payment provider. To prevent charges to a deleted account, the deletion fails with `SUBSCRIPTION_RENEWS` in these cases:
+
+- The subscription renews (`autorenew` is `true`) and its tier is not the `default` tier.
+- The provider has [stopped charging](#when-the-provider-has-stopped-charging), but the subscription is still open there.
+
+The customer has to cancel first. This also applies when an admin deletes the user.
+
+With `references: "organization"`, deleting a user can also leave a subscription that nobody can cancel. If the user is the only member with a role in `cancelRoles`, and the subscription of the organization is still open, deleting the user fails with `SUBSCRIPTION_RENEWS` too. Cancel the subscription, or give the role to another member.
+
+## Example: Stripe and Polar
+
+This example uses both providers in the same app. If you only use one, leave out the code for the other.
+
+```npm
+npm i stripe @polar-sh/sdk
+```
+
+### Connect each tier to its price
+
+In Stripe, create a product for each paid tier, and give its price a lookup key. In Polar, create a product for each paid tier. Then add the lookup key and the Polar product id to each tier:
+
+```ts title="tiers.ts"
+export const tiers = {
+  Free: () => ({ limit: 15 }),
+  Pro: () => ({
+    limit: 900,
+    stripePrice: "pro",
+    polarProduct: "8a1c0c3e-5d0f-4a55-9a5e-3f1f0a2b7c11",
+  }),
+  Enterprise: () => ({
+    included: 900,
+    stripePrice: "enterprise",
+    polarProduct: "c4d2f7b0-1e6a-4b1c-8f0d-6a9e5b3d2f22",
+  }),
+};
+```
+
+These ids are not secrets, so they can be in the browser bundle.
+
+Next, write a rule for each provider that returns the price of a tier. Each case reads it from its own tier:
+
+```ts title="payments/prices.ts"
+import { defineTiers } from "@d4ario0/auth-plugins/subscription";
+import type { Tier } from "../auth";
+import { tiers } from "../tiers";
+
+type Rule = (tier: Tier) => string | null;
+
+/** `null` is not for sale. */
+export const stripePrice: Rule = (tier) =>
+  tier.match({
+    Free: () => null,
+    Pro: (pro) => pro.stripePrice,
+    Enterprise: (enterprise) => enterprise.stripePrice,
+  });
+
+export const polarProduct: Rule = (tier) =>
+  tier.match({
+    Free: () => null,
+    Pro: (pro) => pro.polarProduct,
+    Enterprise: (enterprise) => enterprise.polarProduct,
+  });
+
+/** A second checkout would be a second subscription, and they would pay for both. */
+export const canCheckout = (tier: Tier) =>
+  tier.match({
+    Free: () => true,
+    Pro: () => false,
+    Enterprise: () => false,
+  });
+
+export const makeTier = defineTiers(tiers);
+const everyTier = Object.keys(tiers).flatMap((name) => makeTier(name) ?? []);
+
+/** The other way around, for the webhooks: the tier that was paid for. */
+export const tierFor = (rule: Rule, paid: string | null) =>
+  everyTier.find((tier) => paid !== null && rule(tier) === paid);
+```
+
+- `Free` has no `stripePrice` field, so returning `free.stripePrice` does not compile. You cannot sell it by mistake.
+- If you add a `Team` tier, these rules do not compile until you add its case to each one.
+- `tierFor` does the reverse: it finds the tier for a price id. The webhook needs it because the provider sends the id of the price, not the name of the tier. The checkout and the webhook use the same rules, so they always agree.
+
+### Add the providers to the plugin
+
+Create a client for each provider:
+
+```ts title="payments/clients.ts"
+import { createPolar } from "@polar-sh/sdk/2026-10";
+import Stripe from "stripe";
+
+export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
+export const polar = createPolar({ accessToken: process.env.POLAR_ACCESS_TOKEN! });
+```
+
+Then use the clients in `cancel` and `resume`:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { subscription } from "@d4ario0/auth-plugins/subscription";
+import { polar, stripe } from "./payments/clients";
+import { tiers } from "./tiers";
+
+export const auth = betterAuth({
+  plugins: [
+    subscription({
+      default: "Free",
+      timeZone: "Europe/Madrid",
+      tiers,
+      providers: {
+        stripe: {
+          cancel: ({ externalId }) =>
+            stripe.subscriptions.update(externalId, { cancel_at_period_end: true }),
+          resume: ({ externalId }) =>
+            stripe.subscriptions.update(externalId, { cancel_at_period_end: false }),
+        },
+        polar: {
+          cancel: ({ externalId }) =>
+            polar.subscriptions.update(externalId, { cancel_at_period_end: true }),
+          resume: ({ externalId }) =>
+            polar.subscriptions.update(externalId, { cancel_at_period_end: false }),
+        },
+      },
+    }),
+  ],
+});
+
+export type Tier = typeof auth.$Infer.Tier;
+```
+
+### Create the checkout
+
+The checkout sends the customer to the payment page of the provider. `getSubscription` returns the `referenceId` of the signed-in user or active organization. Send it as metadata, so that the webhook knows who paid:
+
+```ts title="payments/checkout.ts"
+import { auth } from "../auth";
+import { polar, stripe } from "./clients";
+import { canCheckout, makeTier, polarProduct, stripePrice } from "./prices";
+
+const success = "https://example.com/billing?paid";
+
+const notForSale = () => Response.json({ error: "NOT_FOR_SALE" }, { status: 400 });
+
+export async function checkout(headers: Headers, wanted: string, provider: "stripe" | "polar") {
+  const tier = makeTier(wanted);
+  if (!tier) return notForSale();
+
+  const current = await auth.api.getSubscription({ headers });
+  // `ActionRequired` is one that the provider still has open, waiting for a card that works.
+  if (!canCheckout(current.tier) || current.status === "ActionRequired")
+    return Response.json({ error: "ALREADY_SUBSCRIBED" }, { status: 409 });
+
+  const metadata = { referenceId: current.referenceId };
+  if (provider === "polar") {
+    const product = polarProduct(tier);
+    if (!product) return notForSale();
+    const { url } = await polar.checkouts.create({
+      products: [product],
+      metadata,
+      success_url: success,
+    });
+    return Response.json({ url });
+  }
+  const price = stripePrice(tier);
+  if (!price) return notForSale();
+  const { data } = await stripe.prices.list({ lookup_keys: [price], limit: 1 });
+  const { url } = await stripe.checkout.sessions.create({
+    mode: "subscription",
+    line_items: [{ price: data[0]!.id, quantity: 1 }],
+    subscription_data: { metadata },
+    success_url: success,
+  });
+  return Response.json({ url });
+}
+```
+
+### Create the Stripe endpoint
+
+```ts title="api/v1/payments/stripe.ts"
+import { stripe } from "../../../payments/clients";
+import { stripePrice, tierFor } from "../../../payments/prices";
+import { save } from "../../../payments/save";
+
+const MODALITY = { week: "weekly", month: "monthly", year: "yearly" } as const;
+const toDate = (seconds: number) => new Date(seconds * 1000);
+
+export async function POST(request: Request) {
+  const signature = request.headers.get("stripe-signature") ?? "";
+  // The text as it came: parsing it first breaks the signature.
+  const event = await stripe.webhooks
+    .constructEventAsync(await request.text(), signature, process.env.STRIPE_WEBHOOK_SECRET!)
+    .catch(() => null);
+  if (!event) return new Response("Bad signature", { status: 400 });
+
+  switch (event.type) {
+    case "customer.subscription.created":
+    case "customer.subscription.updated":
+    case "customer.subscription.deleted":
+    case "customer.subscription.paused":
+    case "customer.subscription.resumed":
+      await sync(event.data.object.id);
+  }
+  return new Response(null, { status: 204 });
+}
+
+async function sync(id: string) {
+  const now = await stripe.subscriptions.retrieve(id);
+  // Not paid for yet, or never was.
+  if (now.status === "incomplete" || now.status === "incomplete_expired") return;
+
+  const item = now.items.data[0];
+  const tier = tierFor(stripePrice, item?.price.lookup_key ?? null);
+  const modality = MODALITY[item?.price.recurring?.interval as keyof typeof MODALITY];
+  const { referenceId } = now.metadata;
+  if (!referenceId || !item || !tier || !modality)
+    throw new Error(`${id} is not one of our subscriptions`);
+
+  // Stripe stopped trying to charge, or a trial ended without a card.
+  const stopped = now.status === "unpaid" || now.status === "paused";
+  const lastPeriod =
+    now.cancel_at_period_end ||
+    (now.cancel_at !== null && now.cancel_at <= item.current_period_end);
+  const endsAt = stopped ? new Date() : toDate(now.ended_at ?? item.current_period_end);
+
+  await save({
+    referenceId,
+    externalId: id,
+    paymentProvider: "stripe",
+    tier: tier._tag,
+    modality,
+    startsAt: toDate(now.start_date),
+    endsAt,
+    nextBillingDate: endsAt,
+    // One that is stopped and will not renew is over too.
+    status:
+      now.status === "canceled" || (stopped && lastPeriod)
+        ? "Cancelled"
+        : now.status === "past_due" || stopped
+          ? "ActionRequired"
+          : "Active",
+    autorenew: now.status !== "canceled" && !stopped && !lastPeriod,
+  });
+}
+```
+
+In the Stripe dashboard, add the URL of this endpoint and select the five events in the `switch`. For local development, run `stripe listen --forward-to` with your local URL.
+
+### Create the Polar endpoint
+
+```ts title="api/v1/payments/polar.ts"
+import { webhooks } from "@polar-sh/sdk/2026-10";
+import { polar } from "../../../payments/clients";
+import { polarProduct, tierFor } from "../../../payments/prices";
+import { save } from "../../../payments/save";
+
+const MODALITY = { week: "weekly", month: "monthly", year: "yearly" } as const;
+
+export async function POST(request: Request) {
+  const body = await request.text();
+  const headers = Object.fromEntries(request.headers);
+  try {
+    const event = await webhooks.validateEvent(body, headers, process.env.POLAR_WEBHOOK_SECRET!);
+    if (!event.type.startsWith("subscription.")) return new Response(null, { status: 204 });
+  } catch (error) {
+    // One that is newer than the SDK. The signature is fine, so do not ask for it again.
+    if (error instanceof webhooks.PolarWebhookUnknownTypeError)
+      return new Response(null, { status: 202 });
+    return new Response("Bad signature", { status: 403 });
+  }
+  await sync(JSON.parse(body).data.id);
+  return new Response(null, { status: 204 });
+}
+
+async function sync(id: string) {
+  const now = await polar.subscriptions.get(id);
+  // Not paid for yet, or never was.
+  if (now.status === "incomplete" || now.status === "incomplete_expired") return;
+
+  const tier = tierFor(polarProduct, now.product_id);
+  const modality = MODALITY[now.recurring_interval as keyof typeof MODALITY];
+  const { referenceId } = now.metadata;
+  if (typeof referenceId !== "string" || !tier || !modality)
+    throw new Error(`${id} is not one of our subscriptions`);
+
+  // Polar stopped trying to charge, or a trial ended without a card.
+  const stopped =
+    now.status === "unpaid" || now.status === "paused" || now.status === "trial_ended";
+  const endsAt = stopped ? new Date() : new Date(now.ended_at ?? now.current_period_end);
+
+  await save({
+    referenceId,
+    externalId: id,
+    paymentProvider: "polar",
+    tier: tier._tag,
+    modality,
+    startsAt: new Date(now.started_at ?? now.created_at),
+    endsAt,
+    nextBillingDate: endsAt,
+    // One that is stopped and will not renew is over too.
+    status:
+      now.status === "canceled" || (stopped && now.cancel_at_period_end)
+        ? "Cancelled"
+        : now.status === "past_due" || stopped
+          ? "ActionRequired"
+          : "Active",
+    autorenew: now.status !== "canceled" && !stopped && !now.cancel_at_period_end,
+  });
+}
+```
+
+Do not catch the errors of `sync` in either endpoint. When it throws, the provider receives a 500 response and sends the event again later.
+
+### Result
+
+This is what the example stores for each state at the provider:
+
+| State at the provider | `status` | Tier of the customer |
+| --- | --- | --- |
+| `trialing`, `active` | `Active` | The tier they bought |
+| `active`, cancelled at the end of the period | `Active` | The tier they bought, until `endsAt` |
+| `past_due` | `ActionRequired` | The tier they bought, while the provider retries the payment |
+| `unpaid`, `paused`, `trial_ended` | `ActionRequired` | `Free` |
+| `unpaid`, `paused`, `trial_ended`, after the customer cancels | `Cancelled` | `Free` |
+| `canceled` | `Cancelled` | `Free` |
+
+The example also handles a change of plan. When the price of the subscription changes at the provider, the webhook stores the new tier. To let customers change their plan or their card, use the customer portal of [Stripe](https://docs.stripe.com/customer-management) or [Polar](https://polar.sh/docs/features/customer-portal).
+
+<Callout type="warn">
+  In your Stripe settings, choose what happens when every retry of a payment fails. Select cancelling the subscription or marking it as unpaid. If you leave it as past due, the customer keeps the tier without paying.
+</Callout>
+
+## Use it with Better Auth's payment plugins
+
+- **Polar and Dodo Payments:** you can use their Better Auth plugins, such as [Polar's](https://better-auth.com/docs/plugins/polar), together with this one. They add a checkout and a customer portal, and do not store the subscription.
+- **Stripe:** do not use Better Auth's [Stripe plugin](https://better-auth.com/docs/plugins/stripe) together with this one. Both add a `subscription` table and a `cancelSubscription` endpoint.

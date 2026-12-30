@@ -1,0 +1,11 @@
+{
+  "pages": [
+    "index",
+    "---Plugins---",
+    "organization",
+    "subscription",
+    "authorized-device",
+    "---Secondary Storage---",
+    "durable-objects"
+  ]
+}

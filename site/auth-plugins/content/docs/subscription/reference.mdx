@@ -1,0 +1,250 @@
+---
+title: Reference
+description: Every option, endpoint, type and error of the subscription plugin.
+icon: List
+---
+
+## Options
+
+| Option | Required | |
+| --- | --- | --- |
+| [`tiers`](/auth-plugins/docs/subscription/configuration#tiers) | Yes | One function for each tier |
+| [`default`](/auth-plugins/docs/subscription/configuration#default) | Yes | The tier without a subscription |
+| [`timeZone`](/auth-plugins/docs/subscription/configuration#timezone) |  | The time zone of the billing days. Default: `"UTC"` |
+| [`references`](/auth-plugins/docs/subscription/configuration#references) |  | Who owns a subscription. Default: `"user"` |
+| [`cancelRoles`](/auth-plugins/docs/subscription/configuration#cancelroles) |  | The organization roles that can cancel and resume. Default: `["owner"]` |
+| [`createDefault`](/auth-plugins/docs/subscription/configuration#createdefault) |  | Stores a row for each new customer. Default: `false` |
+| [`providers`](/auth-plugins/docs/subscription/configuration#providers) |  | Your payment providers |
+| [`schema`](/auth-plugins/docs/subscription/configuration#schema) |  | Your own columns, and other names for the table and its columns |
+| [`onSubscriptionConfirmation`](/auth-plugins/docs/subscription/configuration#customer-notifications) | | A customer gets a paid tier |
+| [`onSubscriptionNotice`](/auth-plugins/docs/subscription/configuration#customer-notifications) | | A subscription changes |
+| [`onSubscriptionCancellation`](/auth-plugins/docs/subscription/configuration#customer-notifications) | | A subscription stops renewing |
+| [`hooks`](/auth-plugins/docs/subscription/configuration#hooks) |  | Functions that run before and after each change |
+
+## Methods
+
+| Client | Server | Endpoint |
+| --- | --- | --- |
+| [`subscription.get`](/auth-plugins/docs/subscription/setup#get-the-subscription) | `getSubscription` | `GET /subscription/get` |
+| [`subscription.cancel`](/auth-plugins/docs/subscription/setup#cancel-the-subscription) | `cancelSubscription` | `POST /subscription/cancel` |
+| [`subscription.resume`](/auth-plugins/docs/subscription/setup#resume-the-subscription) | `resumeSubscription` | `POST /subscription/resume` |
+| | [`createSubscription`](/auth-plugins/docs/subscription/setup#create-a-subscription) | None |
+| | [`updateSubscription`](/auth-plugins/docs/subscription/setup#update-a-subscription) | None |
+| | [`listSubscriptions`](/auth-plugins/docs/subscription/setup#list-subscriptions) | None |
+
+## Types
+
+| Type | |
+| --- | --- |
+| `typeof auth.$Infer.Tier` | The union of your tiers |
+| `typeof auth.$Infer.Subscription` | The value that `getSubscription` returns |
+| `typeof auth.$Infer.SubscriptionRow` | A row of the table, as in `listSubscriptions` and the hooks. Includes your own columns |
+| `SubscriptionRow` | A row of the table, without your own columns |
+| `Status` | `"Active" \| "ActionRequired" \| "Cancelled"` |
+| `NoticeType` | `"tier-changed" \| "payment-failed" \| "resumed" \| "ended"` |
+| `Modality` | `"weekly" \| "monthly" \| "yearly"` |
+
+## Helpers
+
+Import these functions from `@d4ario0/auth-plugins/subscription`:
+
+| Function | |
+| --- | --- |
+| `defineTiers(tiers)` | Returns a function that creates a tier from its name. That function returns `undefined` if the name is not in `tiers` |
+| `cycleEnd(startsAt, modality, now?)` | Returns the end of the billing cycle that contains `now`. To get the end of the next cycle, pass the current `endsAt` as `now` |
+| `toZoned(date, timeZone)` | Converts a `Date` to a `Temporal.ZonedDateTime`, which `cycleEnd` requires |
+| `toDate(zoned)` | Converts a `Temporal.ZonedDateTime` to a `Date`, to store it |
+
+## Errors
+
+| Code | Status | Cause |
+| --- | --- | --- |
+| `SUBSCRIPTION_NOT_FOUND` | 404 | You cancelled, resumed or updated a subscription that does not exist |
+| `SUBSCRIPTION_EXISTS` | 409 | You called `createSubscription` for an owner that already has a row. Use `updateSubscription` |
+| `MISSING_ENDS_AT` | 400 | You used `updateSubscription` to move a default row that never ends to another tier, without sending `endsAt` |
+| `SUBSCRIPTION_ENDED` | 400 | The customer resumed a subscription that has ended. They have to subscribe again |
+| `SUBSCRIPTION_CHANGED` | 409 | Another subscription replaced this one during the request. Read the subscription again before you retry |
+| `SUBSCRIPTION_RENEWS` | 400 | You tried to delete a user or organization whose subscription is still open, or the only user who can cancel the subscription of an organization. Cancel it first |
+| `SUBSCRIPTION_FORBIDDEN` | 403 | The user is not a member of the organization, or their role is not in `cancelRoles` |
+| `NO_ACTIVE_ORGANIZATION` | 400 | The session has no active organization |
+| `INVALID_PROVIDER` | 400 | The `paymentProvider` is not in `providers`, or `externalId` and `paymentProvider` were not sent together |
+| `RESUME_NOT_SUPPORTED` | 501 | The payment provider has no `resume` function, or the subscription has no `paymentProvider` |
+| `UNKNOWN_TIER` | 500 | The stored tier, or the tier that a hook returned, is not in `tiers` |
+
+## Schema
+
+The plugin adds one table to your database. It does not change your existing tables.
+
+Table name: `subscription`
+
+| Field | Type | Key | Description |
+| --- | --- | --- | --- |
+| `id` | string | Primary | The id of the subscription in your database |
+| `referenceId` | string | Foreign, unique | The id of the user or organization that owns the subscription. Each owner has one row at most |
+| `externalId` | string, optional | Indexed | The id of the subscription at your payment provider, such as `sub_1Qx` in Stripe |
+| `paymentProvider` | string, optional | | The name of the payment provider, such as `stripe`. It must be one of your `providers`. It is stored in lowercase |
+| `tier` | string | | The name of the tier, such as `Pro`. The data of the tier is not stored |
+| `startsAt` | date | | When the subscription started. Billing cycles are counted from this date |
+| `endsAt` | date, optional | | When the paid period ends. The customer has access until this moment, but not at it. `null` means that it never ends |
+| `nextBillingDate` | date, optional | | When the next charge is due |
+| `modality` | string | | The length of a billing cycle: `weekly`, `monthly` or `yearly` |
+| `status` | string | | `Active`, `ActionRequired` or `Cancelled` |
+| `autorenew` | boolean | | Whether the subscription renews at `endsAt` |
+
+A customer who never subscribed has no row, unless you set [`createDefault`](/auth-plugins/docs/subscription/configuration#createdefault). Deleting a user or organization also deletes its row.
+
+### Create the table manually
+
+[`auth migrate` and `auth generate`](/auth-plugins/docs/subscription/setup#3-migrate-the-database) create the table for you. To create it yourself, copy the version for your database:
+
+```sql tab="SQLite" tab-group="database"
+CREATE TABLE "subscription" (
+  "id" text NOT NULL PRIMARY KEY,
+  "referenceId" text NOT NULL UNIQUE,
+  "externalId" text,
+  "paymentProvider" text,
+  "tier" text NOT NULL,
+  "startsAt" date NOT NULL,
+  "endsAt" date,
+  "nextBillingDate" date,
+  "modality" text NOT NULL,
+  "status" text NOT NULL,
+  "autorenew" integer NOT NULL,
+  FOREIGN KEY ("referenceId") REFERENCES "user" ("id") ON DELETE CASCADE
+);
+CREATE INDEX "subscription_externalId_idx" ON "subscription" ("externalId");
+```
+
+```sql tab="PostgreSQL"
+CREATE TABLE "subscription" (
+  "id" text NOT NULL PRIMARY KEY,
+  "referenceId" text NOT NULL UNIQUE,
+  "externalId" text,
+  "paymentProvider" text,
+  "tier" text NOT NULL,
+  "startsAt" timestamptz NOT NULL,
+  "endsAt" timestamptz,
+  "nextBillingDate" timestamptz,
+  "modality" text NOT NULL,
+  "status" text NOT NULL,
+  "autorenew" boolean NOT NULL,
+  FOREIGN KEY ("referenceId") REFERENCES "user" ("id") ON DELETE CASCADE
+);
+CREATE INDEX "subscription_externalId_idx" ON "subscription" ("externalId");
+```
+
+```sql tab="MySQL"
+CREATE TABLE `subscription` (
+  `id` varchar(36) NOT NULL PRIMARY KEY,
+  `referenceId` varchar(36) NOT NULL UNIQUE,
+  `externalId` varchar(255),
+  `paymentProvider` text,
+  `tier` text NOT NULL,
+  `startsAt` timestamp(3) NOT NULL,
+  `endsAt` timestamp(3) NULL,
+  `nextBillingDate` timestamp(3) NULL,
+  `modality` text NOT NULL,
+  `status` text NOT NULL,
+  `autorenew` boolean NOT NULL,
+  FOREIGN KEY (`referenceId`) REFERENCES `user` (`id`) ON DELETE CASCADE
+);
+CREATE INDEX `subscription_externalId_idx` ON `subscription` (`externalId`);
+```
+
+```ts tab="Drizzle (SQLite)"
+export const subscription = sqliteTable(
+  "subscription",
+  {
+    id: text("id").primaryKey(),
+    referenceId: text("reference_id")
+      .notNull()
+      .unique()
+      .references(() => user.id, { onDelete: "cascade" }),
+    externalId: text("external_id"),
+    paymentProvider: text("payment_provider"),
+    tier: text("tier").notNull(),
+    startsAt: integer("starts_at", { mode: "timestamp_ms" }).notNull(),
+    endsAt: integer("ends_at", { mode: "timestamp_ms" }),
+    nextBillingDate: integer("next_billing_date", { mode: "timestamp_ms" }),
+    modality: text("modality").notNull(),
+    status: text("status").notNull(),
+    autorenew: integer("autorenew", { mode: "boolean" }).notNull(),
+  },
+  (table) => [index("subscription_externalId_idx").on(table.externalId)],
+);
+```
+
+```ts tab="Drizzle (PostgreSQL)"
+export const subscription = pgTable(
+  "subscription",
+  {
+    id: text("id").primaryKey(),
+    referenceId: text("reference_id")
+      .notNull()
+      .unique()
+      .references(() => user.id, { onDelete: "cascade" }),
+    externalId: text("external_id"),
+    paymentProvider: text("payment_provider"),
+    tier: text("tier").notNull(),
+    startsAt: timestamp("starts_at").notNull(),
+    endsAt: timestamp("ends_at"),
+    nextBillingDate: timestamp("next_billing_date"),
+    modality: text("modality").notNull(),
+    status: text("status").notNull(),
+    autorenew: boolean("autorenew").notNull(),
+  },
+  (table) => [index("subscription_externalId_idx").on(table.externalId)],
+);
+```
+
+```ts tab="Drizzle (MySQL)"
+export const subscription = mysqlTable(
+  "subscription",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    referenceId: varchar("reference_id", { length: 36 })
+      .notNull()
+      .unique()
+      .references(() => user.id, { onDelete: "cascade" }),
+    externalId: varchar("external_id", { length: 255 }),
+    paymentProvider: text("payment_provider"),
+    tier: text("tier").notNull(),
+    startsAt: timestamp("starts_at", { fsp: 3 }).notNull(),
+    endsAt: timestamp("ends_at", { fsp: 3 }),
+    nextBillingDate: timestamp("next_billing_date", { fsp: 3 }),
+    modality: text("modality").notNull(),
+    status: text("status").notNull(),
+    autorenew: boolean("autorenew").notNull(),
+  },
+  (table) => [index("subscription_externalId_idx").on(table.externalId)],
+);
+```
+
+```prisma tab="Prisma"
+model Subscription {
+  id              String    @id
+  referenceId     String    @unique
+  externalId      String?
+  paymentProvider String?
+  user            User      @relation(fields: [referenceId], references: [id], onDelete: Cascade)
+  tier            String
+  startsAt        DateTime
+  endsAt          DateTime?
+  nextBillingDate DateTime?
+  modality        String
+  status          String
+  autorenew       Boolean
+
+  @@index([externalId])
+  @@map("subscription")
+}
+
+model User {
+  // ...the fields you have
+  subscription Subscription?
+}
+```
+
+These versions are for subscriptions that belong to users. With `references: "organization"`, change the foreign key of `referenceId` to reference the `organization` table instead of `user`.
+
+To use other names in the database, see [Other names in the database](/auth-plugins/docs/subscription/configuration#other-names-in-the-database).

@@ -1,0 +1,288 @@
+---
+title: Setup and usage
+description: Add the plugins, and use each method to pair, check, list and revoke devices.
+icon: Rocket
+---
+
+## Setup
+
+### 1. Add the plugins to your auth config
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { device, deviceGrant } from "@d4ario0/auth-plugins/authorized-device"; // [!code highlight]
+
+export const auth = betterAuth({
+  // ...your options
+  plugins: [
+    deviceGrant({ // [!code highlight]
+      authorize: ({ user }) => user.email === "manager@example.com", // [!code highlight]
+    }), // [!code highlight]
+    device(), // [!code highlight]
+  ],
+});
+```
+
+`authorize` decides who can manage the devices. Here, only one user can. [Configuration](/auth-plugins/docs/authorized-device/configuration#authorize) shows how to write your own rule.
+
+If the devices use a different app with its own server, put `device` in that app. See [Use two apps](/auth-plugins/docs/authorized-device/configuration#use-two-apps).
+
+### 2. Migrate the database
+
+The plugins add one table, [`device`](/auth-plugins/docs/authorized-device/reference#schema).
+
+**With a direct connection,** `migrate` creates it:
+
+```npm
+npx auth migrate
+```
+
+**With Drizzle or Prisma,** `generate` adds it to your schema file. Then run the migration with Drizzle or Prisma:
+
+```npm
+npx auth generate
+```
+
+### 3. Add the client plugins
+
+```ts title="auth-client.ts"
+import { createAuthClient } from "better-auth/client";
+import { deviceClient, deviceGrantClient } from "@d4ario0/auth-plugins/authorized-device/client"; // [!code highlight]
+
+export const authClient = createAuthClient({
+  plugins: [deviceGrantClient(), deviceClient()], // [!code highlight]
+});
+```
+
+## Usage
+
+A user who manages devices calls these methods. They need a session, and they run [`authorize`](/auth-plugins/docs/authorized-device/configuration#authorize) first:
+
+- [Grant a device](#grant-a-device)
+- [List devices](#list-devices)
+- [Revoke a device](#revoke-a-device)
+
+The device calls these methods. They do not need a session:
+
+- [Redeem a code](#redeem-a-code)
+- [Get the device](#get-the-device)
+- [Disconnect the device](#disconnect-the-device)
+
+### Grant a device
+
+Creates a device, and returns the code to type on it.
+
+**Endpoint:** `POST /device/grant`
+
+```ts tab="Client" tab-group="side"
+const { data, error } = await authClient.device.grant({
+  label: "door-1",
+  expiresIn: 60 * 60 * 8, // 8 hours
+});
+```
+
+```ts tab="Server"
+const data = await auth.api.grantDevice({
+  headers: request.headers,
+  body: {
+    label: "door-1",
+    expiresIn: 60 * 60 * 8, // 8 hours
+  },
+});
+```
+
+| Field | |
+| --- | --- |
+| `expiresIn` | Required. The time until the device expires, in seconds. The maximum is 34560000, which is 400 days |
+| `label` | A name of up to 100 characters. Default: `device-` and a number, such as `device-1` |
+| [Your columns](/auth-plugins/docs/authorized-device/configuration#schema) | The data that you store about each device |
+
+#### Result
+
+| Field | |
+| --- | --- |
+| `code` | The code to type on the device, such as `K3T9QX2M`. It works once |
+| `codeExpiresAt` | When the code expires. By default, 3 minutes after the call |
+| `device` | The new device, with the same fields as in [the list](#list-devices) |
+
+Only this call returns the code. If you lose the code, or if it expires, revoke the device. Then grant a new one.
+
+<Callout>
+  A label is not unique. Its purpose is to help people recognize a device. In your own tables and logs, store the `id`.
+</Callout>
+
+### Redeem a code
+
+Exchanges the code for the cookie of the device. Call it on the device.
+
+**Endpoint:** `POST /device/redeem`
+
+```ts tab="Client" tab-group="side"
+const { data, error } = await authClient.device.redeem({ code });
+```
+
+```ts tab="Server"
+// Return this response to the device, because it has the cookie.
+const response = await auth.api.redeemDevice({ body: { code }, asResponse: true });
+```
+
+| Field | |
+| --- | --- |
+| `code` | Required. You can send lowercase letters, and spaces before and after the code |
+
+#### Result
+
+The device, as in [Get the device](#get-the-device). If the code is wrong, expired or already used, the error is `INVALID_DEVICE_CODE`.
+
+If the device has no browser, see [Embedded devices](/auth-plugins/docs/authorized-device/embedded).
+
+### Get the device
+
+Returns the device that sent the request. Call it on your server before you do anything for a device.
+
+**Endpoint:** `GET /device/get`
+
+```ts tab="Client" tab-group="side"
+const { data: device } = await authClient.device.get();
+```
+
+```ts tab="Server"
+const device = await auth.api.getDevice({ headers: request.headers });
+```
+
+#### Result
+
+| Field | |
+| --- | --- |
+| `id` | The id of the device |
+| `label` | Its label |
+| `expiresAt` | When it expires |
+| [Your columns](/auth-plugins/docs/authorized-device/configuration#schema) | The data that you store about each device |
+
+The result is `null` in three cases:
+
+- The request has no device cookie.
+- A user revoked the device, or the device disconnected.
+- The device expired.
+
+For example, this route is only for devices:
+
+```ts title="orders.ts"
+import { auth } from "./auth";
+
+export async function createOrder(request: Request) {
+  const device = await auth.api.getDevice({ headers: request.headers });
+  if (!device) return new Response("Pair this device first", { status: 401 });
+  return new Response(`Order from ${device.label}`);
+}
+```
+
+`getDevice` reads the database each time. So a revoked device stops at its next request.
+
+<Callout type="warn">
+  On the client, use the result only to choose what to show. Always check the device on the server too.
+</Callout>
+
+### List devices
+
+Returns the devices, the newest first.
+
+**Endpoint:** `GET /device/list`
+
+```ts tab="Client" tab-group="side"
+const { data, error } = await authClient.device.list({
+  query: { limit: 20, offset: 0 },
+});
+```
+
+```ts tab="Server"
+const devices = await auth.api.listDevices({
+  headers: request.headers,
+  query: { limit: 20, offset: 0 },
+});
+```
+
+| Field | |
+| --- | --- |
+| `limit` | The maximum number of devices, up to `1000`. Default: `100` |
+| `offset` | The number of devices to skip. Default: `0` |
+| [Your text columns](/auth-plugins/docs/authorized-device/configuration#schema) | Return only the devices with this value |
+
+#### Result
+
+An array of devices. Each one has the fields of [Get the device](#get-the-device), and these:
+
+| Field | |
+| --- | --- |
+| `status` | `pending`, `active`, `expired` or `revoked` |
+| `createdAt` | When a user granted it |
+| `grantedBy` | The id of the user who granted it |
+| `pairedAt` | When it redeemed its code, or `null` |
+| `revokedAt` | When a user revoked it, or when it disconnected. Otherwise `null` |
+| `revokedBy` | The id of the user who revoked it. `null` if it disconnected |
+
+| `status` | Meaning |
+| --- | --- |
+| `pending` | Nobody redeemed its code yet |
+| `active` | It redeemed its code, and it works |
+| `expired` | It passed its `expiresAt` date. This includes a device that nobody paired |
+| `revoked` | A user revoked it, or it disconnected |
+
+The plugin takes `grantedBy` and `revokedBy` from the session, so a request cannot change them. Both become `null` after you delete the user. If you need a permanent record, write your own log.
+
+### Revoke a device
+
+Stops a device. Its next request has no access.
+
+**Endpoint:** `POST /device/revoke`
+
+```ts tab="Client" tab-group="side"
+const { data, error } = await authClient.device.revoke({ id });
+```
+
+```ts tab="Server"
+const device = await auth.api.revokeDevice({
+  headers: request.headers,
+  body: { id },
+});
+```
+
+| Field | |
+| --- | --- |
+| `id` | Required. The id of the device |
+
+#### Result
+
+The revoked device, with the same fields as in [the list](#list-devices). It stays in the list, so that you can see which devices had access.
+
+To replace a broken device, revoke it. Then grant a new one. The two devices can have the same label.
+
+### Disconnect the device
+
+Stops the device that sends the request, and deletes its cookie. Use it for a "disconnect" button on the device.
+
+**Endpoint:** `POST /device/disconnect`
+
+```ts tab="Client" tab-group="side"
+const { data, error } = await authClient.device.disconnect();
+```
+
+```ts tab="Server"
+// Return this response to the device, because it deletes the cookie.
+const response = await auth.api.disconnectDevice({
+  headers: request.headers,
+  asResponse: true,
+});
+```
+
+#### Result
+
+`{ success: true }`. To connect again, the device needs a new code.
+
+## Security
+
+- **The cookie is HttpOnly.** Scripts in the page cannot read it. The database contains only a SHA-256 hash of its value.
+- **A code is short.** It has 8 letters and digits, works once, and expires after 3 minutes.
+- **Each IP address can send 20 codes a minute.** To change this limit, see [Rate limit](/auth-plugins/docs/authorized-device/configuration#rate-limit).
+- **Better Auth stores the codes as plain text by default.** To store a hash, see [Store the codes as a hash](/auth-plugins/docs/authorized-device/configuration#store-the-codes-as-a-hash).
+- **A device continues to work after you delete the user who granted it.** If the device must stop, revoke it before you delete the user.

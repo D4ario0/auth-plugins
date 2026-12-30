@@ -1,0 +1,140 @@
+---
+title: Authorized devices
+description: Pair a phone, a kiosk or a screen with a short code, without creating a user for it.
+icon: Smartphone
+---
+
+Some devices need access to your app, but no user owns them. Examples are a ticket scanner at a door, a kiosk or a screen in a kitchen. This plugin gives a device access with a code. A signed-in user grants the device and gets the code. Someone types the code on the device. The device then works until it expires, or until a user revokes it.
+
+## Quick example
+
+A manager has a laptop, and wants to give access to a phone at the door. In this example, one app does both jobs:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { device, deviceGrant } from "@d4ario0/auth-plugins/authorized-device";
+
+export const auth = betterAuth({
+  // ...your options
+  plugins: [
+    deviceGrant({ authorize: ({ user }) => user.email === "manager@example.com" }),
+    device(),
+  ],
+});
+```
+
+```ts title="auth-client.ts"
+import { createAuthClient } from "better-auth/client";
+import { deviceClient, deviceGrantClient } from "@d4ario0/auth-plugins/authorized-device/client";
+
+export const authClient = createAuthClient({
+  plugins: [deviceGrantClient(), deviceClient()],
+});
+```
+
+**1. On the laptop,** the manager is signed in, and grants a device for 8 hours:
+
+```ts title="laptop.ts"
+import { authClient } from "./auth-client";
+
+const { data } = await authClient.device.grant({ label: "door-1", expiresIn: 60 * 60 * 8 });
+console.log(data?.code); // "K3T9QX2M"
+```
+
+**2. On the phone,** nobody is signed in. Someone types the code:
+
+```ts title="phone.ts"
+import { authClient } from "./auth-client";
+
+const { data } = await authClient.device.redeem({ code: "K3T9QX2M" });
+console.log(data?.label); // "door-1"
+```
+
+**3. On the server,** each request from the phone now has a device:
+
+```ts title="server.ts"
+import { auth } from "./auth";
+
+export async function handler(request: Request) {
+  const device = await auth.api.getDevice({ headers: request.headers });
+  if (!device) return new Response("Pair this device first", { status: 401 });
+  return new Response(`Hello, ${device.label}`);
+}
+```
+
+**4. At the end of the day,** the manager revokes the phone from the laptop. Its next request gets a 401:
+
+```ts title="revoke.ts"
+import { authClient } from "./auth-client";
+
+const { data: devices } = await authClient.device.list({ query: {} });
+for (const { id } of devices ?? []) await authClient.device.revoke({ id });
+```
+
+## How it works
+
+There are two plugins, because these are often two different apps:
+
+- **The management app** is where your users manage the devices. It can be any app where users sign in.
+- **The device app** is what runs on the device.
+
+Each app needs its own plugin:
+
+| Plugin | Where it goes | What it does |
+| --- | --- | --- |
+| `deviceGrant` | The management app | Grants, lists and revokes |
+| `device` | The device app | Exchanges the code for a cookie, and reads the device |
+
+1. **A user grants a device** in the management app, and gets a code such as `K3T9QX2M`.
+2. **Someone types the code** on the device. The code works once, and expires after 3 minutes.
+3. **The device gets a cookie.** The cookie expires when the device does.
+4. **Your server calls `getDevice`** in each request, and decides what the device can do.
+
+If one app does both jobs, add both plugins to that app.
+
+## Why not a session
+
+In Better Auth, a session belongs to a user. So there are two ways to give a session to a device, and both have a problem:
+
+| | Problem |
+| --- | --- |
+| The device uses the session of the person who paired it | It can do everything that person can, such as changing their email |
+| You create a user for each device | Your `user` table contains users who are not people. You must exclude them from lists, counts and emails |
+
+This plugin stores devices in their own table and gives each device its own cookie. On a device, `getSession` returns `null`, because the device has no session. Only `getDevice` reads the cookie of the device.
+
+## Not based on an RFC
+
+<Callout>
+  This plugin does not implement an RFC or any other standard. The pairing flow is our own design.
+</Callout>
+
+The reason is simple. We believe that your fast food kiosk should not have to impersonate Dave from IT to take an order.
+
+RFC 8628 is the standard for devices, and Better Auth implements it in its [device authorization plugin](https://better-auth.com/docs/plugins/device-authorization). In that flow, the device shows a code and a user approves it. The device then gets a session of that user. If Dave approves the kiosk, the kiosk is Dave.
+
+That is correct for a CLI or a TV app, because they act for the person who uses them. A kiosk acts for nobody. It is a kiosk, and it needs its own identity.
+
+External devices, such as kiosks and event scanners, also need two things that the plugin does not have:
+
+- **A way to keep the app and its devices in sync.** The plugin has no list of paired devices with their status, and no method to revoke one of them. You can only manage the sessions of the user.
+- **Data about each device,** such as its label or its event. You must build that yourself.
+
+If your device acts for a user, or if you need a standard, use Better Auth's plugin.
+
+## Guides
+
+<Cards>
+  <Card title="Setup and usage" href="/auth-plugins/docs/authorized-device/setup">
+    Add the plugins, and use each method to pair, check, list and revoke devices
+  </Card>
+  <Card title="Configuration" href="/auth-plugins/docs/authorized-device/configuration">
+    Decide who manages the devices, add your own columns, and use organizations or two apps
+  </Card>
+  <Card title="Embedded devices" href="/auth-plugins/docs/authorized-device/embedded">
+    Pair a microcontroller with MicroPython or C++
+  </Card>
+  <Card title="Reference" href="/auth-plugins/docs/authorized-device/reference">
+    Every option, method, type and error, and the table for each database
+  </Card>
+</Cards>

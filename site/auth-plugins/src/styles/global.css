@@ -1,0 +1,82 @@
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+@theme {
+  --font-sans: 'Geist Variable', sans-serif;
+  --font-mono: 'Geist Mono Variable', monospace;
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+/* The introduction: pointing at a plugin shows its lines in the file. */
+.auth-map {
+  --mark: #0f766e;
+  --mark-soft: #0f766e14;
+}
+.dark .auth-map {
+  --mark: #5eead4;
+  --mark-soft: #5eead41a;
+}
+.auth-map nav {
+  display: grid;
+  gap: 0.25rem;
+  margin-inline: -0.75rem;
+}
+@media (min-width: 640px) {
+  .auth-map nav {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+.auth-map nav a {
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  font-size: 0.875rem;
+  transition: background-color 120ms;
+}
+.auth-map nav strong {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--mark);
+  text-underline-offset: 4px;
+}
+.auth-map nav span {
+  color: var(--color-fd-muted-foreground);
+}
+.auth-map nav a:is(:hover, :focus-visible) {
+  background: var(--mark-soft);
+}
+.auth-map nav a:focus-visible {
+  outline: 2px solid var(--mark);
+}
+.auth-map .line {
+  transition: opacity 120ms;
+}
+.auth-map:has(nav a:is(:hover, :focus-visible)) .line {
+  opacity: 0.35;
+}
+.auth-map:has(.organization:is(:hover, :focus-visible)) .line:nth-child(9),
+.auth-map:has(.subscription:is(:hover, :focus-visible)) .line:nth-child(n + 10):nth-child(-n + 17),
+.auth-map:has(.authorized-device:is(:hover, :focus-visible)) .line:nth-child(18),
+.auth-map:has(.durable-objects:is(:hover, :focus-visible)) .line:nth-child(20) {
+  opacity: 1;
+  background: var(--mark-soft);
+  box-shadow: inset 3px 0 var(--mark);
+}
+@media (prefers-reduced-motion: reduce) {
+  .auth-map nav a,
+  .auth-map .line {
+    transition: none;
+  }
+}

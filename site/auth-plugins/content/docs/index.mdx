@@ -1,0 +1,75 @@
+---
+title: Introduction
+description: Organization, subscription, device and Durable Object plugins for Better Auth.
+icon: BookOpen
+---
+
+This package adds four features to [Better Auth](https://better-auth.com). You can use each one without the others:
+
+<div className="auth-map">
+<nav className="not-prose" aria-label="Plugins">
+  <a className="organization" href="/auth-plugins/docs/organization">
+    <strong>Organization</strong>
+    <span>Better Auth's organizations, with the last active one restored on sign-in.</span>
+  </a>
+  <a className="subscription" href="/auth-plugins/docs/subscription">
+    <strong>Subscription</strong>
+    <span>Vendor-agnostic subscriptions, with typed tiers.</span>
+  </a>
+  <a className="authorized-device" href="/auth-plugins/docs/authorized-device">
+    <strong>Authorized devices</strong>
+    <span>Scanners and kiosks that pair with a code, without a user.</span>
+  </a>
+  <a className="durable-objects" href="/auth-plugins/docs/durable-objects">
+    <strong>Durable Objects</strong>
+    <span>Sessions and rate limits in a Cloudflare Durable Object.</span>
+  </a>
+</nav>
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { deviceGrant, organization, subscription } from "@d4ario0/auth-plugins";
+import { asSecondaryStorage } from "@d4ario0/auth-plugins/durable-object";
+
+export const createAuth = (storage: DurableObjectStorage) =>
+  betterAuth({
+    plugins: [
+      organization(),
+      subscription({
+        default: "Free",
+        timeZone: "Europe/Madrid",
+        tiers: {
+          Free: () => ({ limit: 15 }),
+          Pro: () => ({ limit: 900 }),
+        },
+      }),
+      deviceGrant({ authorize: ({ user }) => isManager(user.id) }),
+    ],
+    secondaryStorage: asSecondaryStorage(storage),
+  });
+```
+
+</div>
+
+## Which one do you need?
+
+- **[Organization](/auth-plugins/docs/organization):** you use Better Auth's organization plugin, and want users to return to their last organization when they sign in, without writing the hooks yourself.
+- **[Subscription](/auth-plugins/docs/subscription):** you sell plans, and do not want your app to depend on one payment provider. The rules that decide what each customer can do, and the subscription data in your database, are the same with Stripe, Polar or any other vendor.
+- **[Authorized devices](/auth-plugins/docs/authorized-device):** devices that belong to nobody need access to your app, such as ticket scanners. You want to list and revoke them, and not have a fake user for each one.
+- **[Durable Objects](/auth-plugins/docs/durable-objects):** you run Better Auth on Cloudflare Workers, and need sessions and rate limits that are correct on the next read. Workers KV does not guarantee that.
+
+## Installation
+
+```npm
+npm i @d4ario0/auth-plugins
+```
+
+The package requires `better-auth` 1.7.28 or a later 1.7.
+
+Three of the plugins change your database: Organization adds a column to the `user` table, Subscription adds a `subscription` table, and Authorized devices adds a `device` table. After you add any of them, generate the migration:
+
+```npm
+npx auth generate
+```
+
+If you use an AI agent, give it [llms.txt](https://d4ario0.github.io/auth-plugins/llms.txt), which contains this documentation as text.

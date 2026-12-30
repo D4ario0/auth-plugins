@@ -1,0 +1,158 @@
+---
+title: Durable Objects
+description: Store Better Auth's sessions, verification codes and rate limits in a Cloudflare Durable Object.
+icon: Database
+---
+
+Better Auth can store short-lived data, such as sessions, verification codes and rate limits, outside of your main database. This is called [secondary storage](https://better-auth.com/docs/concepts/database#secondary-storage).
+
+`asSecondaryStorage` uses a Cloudflare Durable Object as the secondary storage.
+
+## Installation
+
+```npm
+npm i @d4ario0/auth-plugins
+```
+
+**Requirements:**
+
+- A Durable Object with SQLite storage.
+- A compatibility date after 2026-12-01, because the adapter uses the global `Temporal`.
+
+## Why not Workers KV
+
+Better Auth's [Cloudflare guide](https://better-auth.com/docs/guides/cloudflare#cloudflare-workers-kv) says that Workers KV does not meet the requirements of `secondaryStorage`:
+
+| | Workers KV | Durable Object |
+| --- | --- | --- |
+| Reading after a write | A change can take [60 seconds or more](https://developers.cloudflare.com/kv/concepts/how-kv-works/#consistency) to reach other locations. A user who signed out can still have a session in another location | The next read always returns the new value |
+| Atomic operations | None. Two simultaneous requests can count as one in a rate limit | Reading and changing a value is one operation |
+| Shortest expiration | 60 seconds | No minimum |
+
+<Callout>
+  The adapter uses `ctx.storage.kv`, which is the storage of the Durable Object itself. It is not Workers KV.
+</Callout>
+
+## Set up the storage
+
+Choose one of these setups, depending on where Better Auth runs.
+
+### Better Auth runs in the Durable Object
+
+Pass the storage of the object to `asSecondaryStorage`:
+
+```ts title="auth.ts"
+import { DurableObject } from "cloudflare:workers";
+import { betterAuth } from "better-auth";
+import { asSecondaryStorage } from "@d4ario0/auth-plugins/durable-object";
+
+export class Auth extends DurableObject {
+  #secondaryStorage = asSecondaryStorage(this.ctx.storage);
+
+  #auth = betterAuth({
+    // ...your options
+    secondaryStorage: this.#secondaryStorage,
+  });
+
+  override fetch(request: Request) {
+    return this.#auth.handler(request);
+  }
+}
+```
+
+### Better Auth runs in the Worker
+
+The Durable Object only holds the storage. Expose it with a getter:
+
+```ts title="auth-storage.ts"
+import { DurableObject } from "cloudflare:workers";
+import { asSecondaryStorage } from "@d4ario0/auth-plugins/durable-object";
+
+export class AuthStorage extends DurableObject {
+  #secondaryStorage = asSecondaryStorage(this.ctx.storage);
+
+  get secondaryStorage() {
+    return this.#secondaryStorage;
+  }
+}
+```
+
+In the Worker, read the storage from the stub of the object:
+
+```ts title="worker.ts"
+import { exports } from "cloudflare:workers";
+import { betterAuth } from "better-auth";
+
+export { AuthStorage } from "./auth-storage";
+
+const createAuth = async () =>
+  betterAuth({
+    // ...your options
+    secondaryStorage: await exports.AuthStorage.getByName("auth").secondaryStorage,
+  });
+
+export default {
+  async fetch(request: Request) {
+    const auth = await createAuth();
+    return auth.handler(request);
+  },
+};
+```
+
+This setup has three requirements:
+
+- **Await the storage.** Without `await`, Better Auth receives an RPC proxy instead of the storage, and fails.
+- **Create the auth instance in each request.** A stub only works in the request that created it, so do not store it in a global variable.
+- **Expose the storage with a getter.** RPC cannot read the fields of an object, private or public.
+
+## Delete expired data
+
+The adapter never returns an expired value, but the value stays in the storage until someone reads it. To delete expired values, call `expiredSessionCleanup` once a day from the alarm of the object:
+
+```ts title="auth-storage-cleanup.ts"
+import { DurableObject } from "cloudflare:workers";
+import { asSecondaryStorage, expiredSessionCleanup } from "@d4ario0/auth-plugins/durable-object";
+
+export class AuthStorage extends DurableObject {
+  #secondaryStorage = asSecondaryStorage(this.ctx.storage);
+
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+    super(ctx, env);
+    void ctx.blockConcurrencyWhile(async () => {
+      if ((await ctx.storage.getAlarm()) === null) await this.#scheduleCleanup();
+    });
+  }
+
+  get secondaryStorage() {
+    return this.#secondaryStorage;
+  }
+
+  override async alarm() {
+    expiredSessionCleanup(this.ctx.storage);
+    await this.#scheduleCleanup();
+  }
+
+  #scheduleCleanup() {
+    return this.ctx.storage.setAlarm(Temporal.Now.instant().add({ hours: 24 }).epochMilliseconds);
+  }
+}
+```
+
+A Durable Object can only have one alarm. If your object already uses its alarm, call `expiredSessionCleanup` in your existing `alarm` method.
+
+## Change the key prefix
+
+Every key starts with `auth:`, so that it does not collide with your own keys. To use another prefix, pass the same one to both functions:
+
+```ts
+asSecondaryStorage(this.ctx.storage, { prefix: "data:" });
+expiredSessionCleanup(this.ctx.storage, { prefix: "data:" });
+```
+
+<Callout type="warn">
+  If you change the prefix of an app in production, the adapter no longer finds the existing sessions, and every user is signed out.
+</Callout>
+
+## Next steps
+
+Better Auth's [Cloudflare guide](https://better-auth.com/docs/guides/cloudflare) covers the rest of the setup: Node.js compatibility, secrets and database connections. Follow its [Client IP](https://better-auth.com/docs/guides/cloudflare#client-ip) section, because without it all your users share the same rate limit.

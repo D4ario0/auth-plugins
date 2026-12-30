@@ -1,0 +1,300 @@
+---
+title: Configuration
+description: Each option of the device plugins, with examples for organizations and for two apps.
+icon: Settings
+---
+
+`deviceGrant` has three options: [`authorize`](#authorize), [`schema`](#schema) and [`codeExpiresIn`](#codeexpiresin). `device` has only [`schema`](#schema).
+
+## authorize
+
+Required. A function that decides if a user can manage a device. It runs before each `grant`, `list` and `revoke`:
+
+```ts title="auth.ts"
+deviceGrant({
+  authorize: ({ user }) => user.email.endsWith("@example.com"),
+});
+```
+
+The plugin continues only if `authorize` returns `true`. If you forget the `return`, the plugin refuses the action.
+
+### What it receives
+
+The first argument has these fields:
+
+| Field | |
+| --- | --- |
+| `action` | `"grant"`, `"list"` or `"revoke"` |
+| `user` | The user who sends the request |
+| `session` | The session of that user |
+| `device` | It depends on the `action`. See the next table |
+
+| `action` | What `device` has |
+| --- | --- |
+| `"grant"` | The device that the plugin will store, with your columns, `label` and `expiresAt` |
+| `"list"` | The filters of the request. If there are no filters, the request is for every device in the table |
+| `"revoke"` | The stored device, with `id` and `grantedBy` |
+
+The second argument is the `ctx` of Better Auth, the same as in its own hooks:
+
+| Property | |
+| --- | --- |
+| `ctx.context.adapter` | Reads any table, such as `member` |
+| `ctx.context.internalAdapter` | Better Auth's own methods for users, accounts and sessions |
+| `ctx.headers` | The headers of the request |
+
+### A rule for one action
+
+Check `action`. To return your own message, throw an `APIError`:
+
+```ts title="auth.ts"
+deviceGrant({
+  authorize: ({ action, user, device }) => {
+    if (action === "grant" && device.expiresAt.getTime() > Date.now() + 12 * 60 * 60 * 1000)
+      throw new APIError("BAD_REQUEST", { message: "A device can work for 12 hours at most" });
+    return user.email.endsWith("@example.com");
+  },
+});
+```
+
+### When it refuses
+
+| `action` | Error |
+| --- | --- |
+| `"grant"`, `"list"` | `DEVICE_FORBIDDEN` |
+| `"revoke"` | `DEVICE_NOT_FOUND`, the same as for a device that does not exist. So a user cannot learn which ids exist |
+
+## schema
+
+Your own columns in the `device` table, such as the store or the event of each device. Define them in `additionalFields`:
+
+```ts title="auth.ts"
+deviceGrant({
+  schema: {
+    device: {
+      additionalFields: {
+        storeId: { type: "string", required: true, index: true },
+      },
+    },
+  },
+  authorize: ({ user, device }) => {
+    if (!device.storeId) return false; // a `list` without a filter
+    return canManageStore(user.id, device.storeId); // a function that you write
+  },
+});
+```
+
+Give the same `schema` to `device`. Then [migrate the database](/auth-plugins/docs/authorized-device/setup#2-migrate-the-database) again.
+
+Now `grant` needs a `storeId`, `list` can filter by it, and `getDevice` returns it:
+
+```ts
+await authClient.device.grant({ expiresIn: 60 * 60 * 8, storeId });
+await authClient.device.list({ query: { storeId } });
+```
+
+The device cannot set or change your columns.
+
+<Callout type="warn">
+  Return `false` for a `list` that does not have the filter you need. If you return `true` for every `list`, any signed-in user can read all the devices.
+</Callout>
+
+### Types on the client
+
+Give the type of your auth instance to the client plugins. The client then has the types of your columns:
+
+```ts title="auth-client.ts"
+import { createAuthClient } from "better-auth/client";
+import { deviceClient, deviceGrantClient } from "@d4ario0/auth-plugins/authorized-device/client";
+import type { auth } from "./auth";
+
+export const authClient = createAuthClient({
+  plugins: [deviceGrantClient<typeof auth>(), deviceClient<typeof auth>()],
+});
+```
+
+Use `import type`, so that the code of your server does not go to the browser.
+
+### Kinds of columns
+
+You define each column with Better Auth's field options. This example has one column of each kind:
+
+```ts
+additionalFields: {
+  // Required. Every `grant` must send it.
+  eventId: { type: "string", required: true },
+
+  // Optional. It is `null` if `grant` does not send it.
+  notes: { type: "string", required: false },
+
+  // It is "entrance" if `grant` does not send it.
+  // The type is a list, so any value that is not in the list is an error.
+  door: { type: ["entrance", "exit"], defaultValue: "entrance" },
+
+  // An array of strings. Send an array, and not a string with commas.
+  tags: { type: "string[]", required: false },
+
+  // `grant` cannot set it. It always gets the default value.
+  version: { type: "number", defaultValue: 1, input: false },
+
+  // The plugin stores it, but only `authorize` can read it.
+  internalCode: { type: "string", required: false, returned: false },
+},
+```
+
+- A column with `input: false` also needs a `defaultValue` or `required: false`. Without one of them, every `grant` fails.
+- To check a value with your own rules, set `validator: { input: schema }`, where `schema` is a Zod schema or similar.
+- `list` can filter by columns of type `"string"`, and by columns whose type is a list of values. It cannot filter by arrays, numbers, booleans or dates.
+
+### Other names in the database
+
+`modelName` changes the name of the table, and `fields` changes the names of its columns:
+
+```ts title="auth.ts"
+device({
+  schema: {
+    device: {
+      modelName: "kiosk", // the table is called `kiosk`
+      fields: { grantedBy: "owner_id" }, // and this column `owner_id`
+    },
+  },
+});
+```
+
+Use the same names in both plugins.
+
+## codeExpiresIn
+
+The time until a code expires, in seconds. Default: `180`, which is 3 minutes.
+
+```ts title="auth.ts"
+deviceGrant({
+  codeExpiresIn: 60 * 10, // 10 minutes
+  authorize: ({ user }) => user.email.endsWith("@example.com"),
+});
+```
+
+This is not the time that the device works. For that, use `expiresIn` when you [grant the device](/auth-plugins/docs/authorized-device/setup#grant-a-device).
+
+## Use it with organizations
+
+If your app uses Better Auth's [organization plugin](https://better-auth.com/docs/plugins/organization), a device can belong to an organization. Add an `organizationId` column that references the organization, and check the role of the user in `authorize`:
+
+```ts title="auth-with-organizations.ts"
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { deviceGrant } from "@d4ario0/auth-plugins/authorized-device";
+
+export const auth = betterAuth({
+  // ...your options
+  plugins: [
+    organization(),
+    deviceGrant({
+      schema: {
+        device: {
+          additionalFields: {
+            organizationId: {
+              type: "string",
+              required: true,
+              index: true,
+              references: { model: "organization", field: "id", onDelete: "cascade" },
+            },
+          },
+        },
+      },
+      authorize: async ({ user, device }, ctx) => {
+        if (!device.organizationId) return false;
+        const member = await ctx.context.adapter.findOne<{ role: string }>({
+          model: "member",
+          where: [
+            { field: "organizationId", value: device.organizationId },
+            { field: "userId", value: user.id },
+          ],
+        });
+        // Better Auth stores several roles with commas between them.
+        return !!member && member.role.split(",").includes("owner");
+      },
+    }),
+  ],
+});
+```
+
+Then send the `organizationId` when you grant or list:
+
+```ts
+await authClient.device.grant({ expiresIn: 60 * 60 * 8, organizationId });
+await authClient.device.list({ query: { organizationId } });
+```
+
+- Only owners can grant, list and revoke the devices of their organization.
+- If you delete the organization, the database deletes its devices too.
+- The devices stay in the organization if the user who granted them leaves it.
+
+This example reads the `member` table, and does not use the active organization of the session. A user who is no longer a member can still have a session with that active organization.
+
+## Use two apps
+
+The devices can use a different app, with its own server and domain. Put `deviceGrant` in the app where your users sign in, and `device` in the app of the devices:
+
+```ts title="management-app/auth.ts"
+import { betterAuth } from "better-auth";
+import { deviceGrant } from "@d4ario0/auth-plugins/authorized-device";
+
+export const auth = betterAuth({
+  // ...your options
+  plugins: [deviceGrant({ authorize: ({ user }) => user.email === "manager@example.com" })],
+});
+```
+
+```ts title="device-app/auth.ts"
+import { betterAuth } from "better-auth";
+import { device } from "@d4ario0/auth-plugins/authorized-device";
+
+export const auth = betterAuth({
+  // ...your options
+  plugins: [device()],
+});
+```
+
+On the client, use `deviceGrantClient` in the first app and `deviceClient` in the second one.
+
+These settings must be the same in both apps:
+
+- **The database.** It contains the devices.
+- **`schema`,** if you use it.
+- **`secondaryStorage`,** if you use it. Better Auth stores the codes there.
+- **`verification.storeIdentifier`,** if you set it. If the values are different, the `device` plugin does not find the codes.
+
+<Callout type="warn">
+  This applies only if you set up a `secondaryStorage`. Without one, the codes are in your database.
+
+  Pairing can be unreliable if that storage replicates data between regions with a delay. The management app writes the code in one region, and the device can read from another region that does not have the code yet. The `device` plugin then refuses a valid code. Use a storage that always returns the latest write.
+</Callout>
+
+## Better Auth options
+
+These are not options of the plugins. You set them in `betterAuth`.
+
+### Rate limit
+
+By default, each IP address can send 20 codes a minute. Better Auth applies rate limits only in production, unless you enable them. To change the limit, set a [custom rule](https://better-auth.com/docs/concepts/rate-limit):
+
+```ts title="auth.ts"
+betterAuth({
+  rateLimit: {
+    customRules: { "/device/redeem": { window: 60, max: 5 } },
+  },
+});
+```
+
+### Store the codes as a hash
+
+Better Auth stores the codes as plain text by default. To store a hash:
+
+```ts title="auth.ts"
+betterAuth({
+  verification: { storeIdentifier: "hashed" },
+});
+```
+
+The cookie of a device is always stored as a hash.

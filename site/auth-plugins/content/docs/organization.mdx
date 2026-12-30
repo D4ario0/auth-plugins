@@ -1,0 +1,236 @@
+---
+title: Organization
+description: Better Auth's organization plugin, with the last active organization restored on sign-in.
+icon: Users
+---
+
+`organization` replaces Better Auth's [organization plugin](https://better-auth.com/docs/plugins/organization). It takes the same options, has the same endpoints and tables, and makes five changes:
+
+- A new session starts in the last organization the user was in.
+- A user who is removed from an organization loses it in all their sessions, not only in one.
+- An invitation fails if its email cannot be sent.
+- The slug of an organization can be generated from its name.
+- An invited person can sign up and join with one click.
+
+## Why
+
+Better Auth's plugin already does members, roles, invitations and teams well. Two things kept costing us time.
+
+**Every new session starts without an active organization.** A user with only one organization has to select it after every sign-in. Better Auth's solution is a hook that you write yourself:
+
+```ts
+databaseHooks: {
+  session: {
+    create: {
+      before: async (session) => {
+        // yours to write
+        const organization = await getInitialOrganization(session.userId);
+        return { data: { ...session, activeOrganizationId: organization?.id } };
+      },
+    },
+  },
+},
+```
+
+To write `getInitialOrganization`, you need to store the last organization of each user, update it on every switch, and clear it when the user is removed. We wrote that code in two projects, and then moved it to this plugin.
+
+**Every organization needs a slug,** even in an app that never shows one in a URL. You have to ask the user for a slug, or write a function that generates one.
+
+This plugin handles both, and adds one column to your database.
+
+## Installation
+
+```npm
+npm i @d4ario0/auth-plugins
+```
+
+Change the import. The options you already have stay the same.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins"; // [!code --]
+import { organization } from "@d4ario0/auth-plugins/organization"; // [!code ++]
+
+export const auth = betterAuth({
+  plugins: [organization()],
+});
+```
+
+The client only needs replacing if you use `slug` or `sendJoinEmail`:
+
+```ts title="auth-client.ts"
+import { createAuthClient } from "better-auth/client";
+import { organizationClient } from "better-auth/client/plugins"; // [!code --]
+import { inferOrganization, organizationClient } from "@d4ario0/auth-plugins/organization/client"; // [!code ++]
+import type { auth } from "./auth";
+
+export const authClient = createAuthClient({
+  plugins: [organizationClient({ ...inferOrganization<typeof auth>() })],
+});
+```
+
+`inferOrganization` gives the client the types of your server options: `slug`, `teams`, `dynamicAccessControl` and the additional fields in `schema`. It replaces `inferOrgAdditionalFields`. If you use `ac` and `roles`, pass them too, because the client reads them at runtime:
+
+```ts
+organizationClient({ ...inferOrganization<typeof auth>(), ac, roles });
+```
+
+If the client cannot import the type of `auth`, for example from another repository, set those options by hand.
+
+## Migrate the database
+
+The plugin adds one optional text column to the `user` table: `lastActiveOrganizationId`, the id of the last organization the user was in.
+
+**With a direct connection,** `migrate` adds the column:
+
+```npm
+npx auth migrate
+```
+
+**With Drizzle or Prisma,** `generate` adds the column to your schema file. Then run the migration with Drizzle or Prisma:
+
+```npm
+npx auth generate
+```
+
+**To add the column manually,** copy the version for your database:
+
+```sql tab="SQLite" tab-group="database"
+ALTER TABLE "user" ADD COLUMN "lastActiveOrganizationId" text;
+```
+
+```sql tab="PostgreSQL"
+ALTER TABLE "user" ADD COLUMN "lastActiveOrganizationId" text;
+```
+
+```sql tab="MySQL"
+ALTER TABLE `user` ADD COLUMN `lastActiveOrganizationId` text;
+```
+
+```ts tab="Drizzle (SQLite)"
+export const user = sqliteTable("user", {
+  // ...the columns you have
+  lastActiveOrganizationId: text("last_active_organization_id"),
+});
+```
+
+```ts tab="Drizzle (PostgreSQL)"
+export const user = pgTable("user", {
+  // ...the columns you have
+  lastActiveOrganizationId: text("last_active_organization_id"),
+});
+```
+
+```ts tab="Drizzle (MySQL)"
+export const user = mysqlTable("user", {
+  // ...the columns you have
+  lastActiveOrganizationId: text("last_active_organization_id"),
+});
+```
+
+```prisma tab="Prisma"
+model User {
+  // ...the fields you have
+  lastActiveOrganizationId String?
+}
+```
+
+You do not need to fill in the column for existing users. The plugin sets it the next time a user creates, joins or switches to an organization.
+
+The other tables are the same as in Better Auth's plugin. See its [schema](https://better-auth.com/docs/plugins/organization#schema).
+
+## What changes
+
+### New sessions start in the last organization
+
+When a user signs in, on any device, the active organization is the last one they used. If they are no longer a member of it, the session starts without an active organization.
+
+### Removed members lose access in every session
+
+When a member is removed, leaves, or the organization is deleted, Better Auth's plugin only updates the session that made the request. The organization stays active in the other sessions of that user, such as on their phone.
+
+With this plugin, the organization and its active team are cleared from every session of the user.
+
+### Failed invitation emails return an error
+
+When the invitation email cannot be sent, Better Auth's plugin logs the error and returns a successful response.
+
+With this plugin, the request fails with `INVITATION_EMAIL_FAILED`. You can then invite the same person again.
+
+### Slugs can be generated from the name
+
+The `slug` option sets who provides the slug of an organization. Slugs are unique with every value:
+
+| `slug` | When you create an organization | When you update its name |
+| --- | --- | --- |
+| `"manual"` (default) | You send the slug, as in Better Auth's plugin | The slug stays the same. You can send a new one |
+| `"from-name"` | The slug is generated from the name. If it is taken, the request fails | The slug stays the same, so existing links keep working |
+| `"from-name-unique"` | The slug is generated from the name. If it is taken, a number is added: a second "Acme" gets `acme-2` | The slug stays the same |
+
+Set it on the server:
+
+```ts
+organization({ slug: "from-name-unique" });
+```
+
+The client gets it from `inferOrganization`. Without that, set the same value by hand: `organizationClient({ slug: "from-name-unique" })`.
+
+With `"from-name"` and `"from-name-unique"`:
+
+- TypeScript does not let you send a slug. If a request includes one anyway, it is ignored.
+- The name must contain at least one number or letter from a to z, because the slug is made from those characters.
+- If two users create an organization with the same name at the same moment, one of the requests can fail, also with `"from-name-unique"`.
+
+On the client, the option only changes the types.
+
+### Invited people can join with one click
+
+With Better Auth's plugin, an invited person has to sign up, verify their email, and then accept. With `sendJoinEmail`, one request does all of it. It replaces `sendInvitationEmail`, and also receives a `token`:
+
+```ts title="auth.ts"
+organization({
+  sendJoinEmail: async ({ email, organization, token }) => {
+    await sendEmail({
+      to: email,
+      subject: `Join ${organization.name}`,
+      text: `https://example.com/join?token=${token}`,
+    });
+  },
+});
+```
+
+The link opens a page of your app with a button, which calls `join`:
+
+```ts title="join.ts"
+const token = new URLSearchParams(location.search).get("token") ?? "";
+
+const { data, error } = await authClient.organization.join({ token, name });
+if (data) location.href = data.isNewUser ? "/welcome" : "/";
+```
+
+- A new user is created with a verified email and no password. `name` is optional, and only used for a new user.
+- Someone who already has an account is signed in to it. If they had never verified the email, their old password, linked accounts and sessions are removed, as with a magic link.
+- The token stops working when the invitation is accepted, canceled or expired. The request then fails with `INVALID_JOIN_TOKEN`.
+- If the organization is full, the request fails and no user is created. The token keeps working.
+
+<Callout type="warn">
+  Whoever has the token can sign in as the invited person until the invitation expires, 48 hours by default. Send it only by email, and do not log it. To shorten it, set `invitationExpiresIn`.
+</Callout>
+
+<Callout type="warn">
+  Call `join` from the button, not when the page loads. Some email scanners open links and run the page.
+</Callout>
+
+Better Auth stores the token in its `verification` table, as plain text by default. To store only a hash, set `storeIdentifier`:
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  verification: { storeIdentifier: "hashed" },
+  // To hash only these tokens:
+  // verification: {
+  //   storeIdentifier: { default: "plain", overrides: { "organization-join:": "hashed" } },
+  // },
+});
+```
+
+`join` does not ask for a second factor, and does not run hooks that match the path `/organization/accept-invitation`. The `organizationHooks` do run.

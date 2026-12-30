@@ -1,0 +1,192 @@
+---
+title: Subscription
+description: Vendor-agnostic subscriptions for Better Auth, with tiers that TypeScript checks.
+icon: CreditCard
+---
+
+The subscription plugin adds subscriptions to Better Auth without tying your app to a payment provider. It stores which tier each customer is on and until when, in your own database. Your app asks the plugin what a customer can do, and never asks the payment provider.
+
+## Quick example
+
+You sell two tiers, and only paying customers can create more than 15 documents:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { subscription } from "@d4ario0/auth-plugins/subscription";
+
+export const auth = betterAuth({
+  // ...your options
+  plugins: [
+    subscription({
+      default: "Free",
+      timeZone: "Europe/Madrid",
+      tiers: {
+        Free: () => ({ limit: 15 }),
+        Pro: () => ({ limit: 900 }),
+      },
+    }),
+  ],
+});
+```
+
+**1. The customer pays,** and your webhook saves it:
+
+```ts title="webhook.ts"
+import { auth } from "./auth";
+
+export const onPaid = (userId: string) =>
+  auth.api.createSubscription({
+    body: { referenceId: userId, tier: "Pro", modality: "monthly" },
+  });
+```
+
+**2. Your app reads the tier,** and decides. A customer without a subscription is on `Free`:
+
+```ts title="documents.ts"
+import { auth } from "./auth";
+
+export async function canCreate(headers: Headers, created: number) {
+  const { tier } = await auth.api.getSubscription({ headers });
+  return tier.match({
+    Free: (free) => created < free.limit,
+    Pro: (pro) => created < pro.limit,
+  });
+}
+```
+
+If you add a `Team` tier, `canCreate` does not compile until you add its case.
+
+## Why vendor-agnostic
+
+Most subscription integrations are built for one payment provider. The plan of a customer is a price id of that provider. Your app uses its statuses, and calls its SDK wherever you check access. To change provider, you have to rewrite all of that.
+
+This plugin separates the two:
+
+| | Depends on the payment provider |
+| --- | --- |
+| The names and limits of your tiers, and the rules that check them | No |
+| The `subscription` table | No. It has the same fields for every provider |
+| Reading, cancelling and resuming a subscription, on the server and in the browser | No |
+| The price or product id of each tier | Yes |
+| The checkout, and the webhook endpoint that receives payments | Yes |
+| The `cancel` and `resume` functions in [`providers`](/auth-plugins/docs/subscription/webhooks#configure-your-providers) | Yes |
+
+To add a provider, you write the parts marked "Yes" for it. The rest of your app does not change. You can also use several providers at the same time. For example, new customers can use another provider while the existing ones stay where they are.
+
+You do not need a provider that manages subscriptions either. If yours only charges cards, you can [renew subscriptions from a cron job](/auth-plugins/docs/subscription/cron).
+
+## How it works
+
+1. **You define your tiers** in code, with the data your app needs about each one.
+2. **The customer pays** at your payment provider.
+3. **Your webhook saves the result** with `createSubscription` or `updateSubscription`. Only your server can call them.
+4. **Your app reads the tier** with `getSubscription`, and decides what the customer can do.
+
+## Every decision is fully typed
+
+Put everything your app decides about a tier in one file: how you display it, what it costs and what it allows. Each decision is a function with a `match`, and `match` needs a case for each of your tiers:
+
+```ts title="rules.ts"
+import type { Tier } from "./auth";
+
+// Display
+export const tagline = (tier: Tier) =>
+  tier.match({
+    Free: (free) => `${free.limit} documents a month`,
+    Pro: (pro) => `${pro.limit} documents a month`,
+    Enterprise: (enterprise) => `${enterprise.included} documents included, then pay for each one`,
+  });
+
+// Pricing, in euros
+export const monthlyTotal = (tier: Tier, issued: number) =>
+  tier.match({
+    Free: () => 0,
+    Pro: (pro) => pro.price,
+    Enterprise: (enterprise) =>
+      enterprise.price + Math.max(0, issued - enterprise.included) * 0.1,
+  });
+
+// Permissions
+export const canIssue = (tier: Tier, issued: number) =>
+  tier.match({
+    Free: (free) => issued < free.limit,
+    Pro: (pro) => issued < pro.limit,
+    Enterprise: () => true,
+  });
+```
+
+Then use them with the tier of the customer:
+
+```ts
+const { tier } = await auth.api.getSubscription({ headers });
+if (!canIssue(tier, issued)) return new Response(tagline(tier), { status: 402 });
+```
+
+If you add a `Team` tier, this file does not compile until you decide its display, its price and its permissions. [A tier is not a string](/auth-plugins/docs/subscription/tiers#a-tier-is-not-a-string) explains why this matters.
+
+## What the plugin does not do
+
+- **It does not charge customers.** Payments, invoices, taxes and refunds stay at your payment provider.
+- **It does not enforce limits.** The plugin tells you the tier. Your rules decide what it allows.
+- **It does not receive webhooks.** You write the endpoint, and the [webhooks guide](/auth-plugins/docs/subscription/webhooks) has complete code for Stripe and Polar.
+
+## Concepts
+
+| Term | Meaning |
+| --- | --- |
+| Tier | A plan that a customer can be on, such as `Free` or `Pro` |
+| Default tier | The tier of a customer without a subscription, or whose subscription ended |
+| Rule | A function of your app that takes a tier and returns an answer, such as whether a customer can create a document |
+| Owner | The user or organization that a subscription belongs to. All subscriptions in an app have the same type of owner |
+| Payment provider | The service that charges the customer, such as Stripe or Polar |
+| Billing cycle | The time between two charges: a week, a month or a year |
+
+### How a payment finds its subscription
+
+Two ids connect your database to the payment provider:
+
+| Id | What it identifies | How you use it |
+| --- | --- | --- |
+| `referenceId` | The user or organization that pays | Send it to the provider as metadata when you create the checkout. The provider includes it in the subscription, so you know who paid |
+| `externalId` | The subscription at the provider | Send it to the provider to cancel or change the subscription |
+
+If a customer cancels and later subscribes again, the `referenceId` stays the same and the `externalId` is new. A third field, `paymentProvider`, stores the name of the provider.
+
+## Runtime support
+
+The plugin uses the global `Temporal` to calculate billing dates. These runtimes include it:
+
+- Node.js 26
+- Bun 1.5
+- Cloudflare Workers, with a compatibility date after 2026-12-01
+
+In any other runtime, import a polyfill before the plugin:
+
+```ts
+import "temporal-polyfill/global";
+```
+
+For the TypeScript types of `Temporal`, add `"ESNext.Temporal"` to `lib` in your `tsconfig.json`, or set `lib` to `["ESNext"]`.
+
+## Guides
+
+<Cards>
+  <Card title="Setup and usage" href="/auth-plugins/docs/subscription/setup">
+    Add the plugin, and use each method to read, cancel, resume, create, update and list subscriptions
+  </Card>
+  <Card title="Tiers and rules" href="/auth-plugins/docs/subscription/tiers">
+    Decide what each customer can do with `match`
+  </Card>
+  <Card title="Configuration" href="/auth-plugins/docs/subscription/configuration">
+    Each option: organizations, your own columns, notifications and hooks
+  </Card>
+  <Card title="Payment webhooks" href="/auth-plugins/docs/subscription/webhooks">
+    Connect a payment provider. With complete examples for Stripe and Polar
+  </Card>
+  <Card title="Charge saved cards yourself" href="/auth-plugins/docs/subscription/cron">
+    Renew subscriptions from a cron job, if your payment provider does not renew them
+  </Card>
+  <Card title="Reference" href="/auth-plugins/docs/subscription/reference">
+    Every option, method, type and error, and the table for each database
+  </Card>
+</Cards>

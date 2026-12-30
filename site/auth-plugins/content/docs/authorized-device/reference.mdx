@@ -1,0 +1,210 @@
+---
+title: Reference
+description: Every option, method, type and error of the device plugins, and their table.
+icon: List
+---
+
+## Options
+
+| Option | Plugin | |
+| --- | --- | --- |
+| [`authorize`](/auth-plugins/docs/authorized-device/configuration#authorize) | `deviceGrant` | Required. A function that returns `true` if the user can do the action |
+| [`schema`](/auth-plugins/docs/authorized-device/configuration#schema) | Both | Your columns, and other names for the table and its columns |
+| [`codeExpiresIn`](/auth-plugins/docs/authorized-device/configuration#codeexpiresin) | `deviceGrant` | The time until a code expires, in seconds. Default: `180` |
+
+## Methods
+
+| Client | Server | Endpoint | Plugin |
+| --- | --- | --- | --- |
+| [`device.grant`](/auth-plugins/docs/authorized-device/setup#grant-a-device) | `grantDevice` | `POST /device/grant` | `deviceGrant` |
+| [`device.list`](/auth-plugins/docs/authorized-device/setup#list-devices) | `listDevices` | `GET /device/list` | `deviceGrant` |
+| [`device.revoke`](/auth-plugins/docs/authorized-device/setup#revoke-a-device) | `revokeDevice` | `POST /device/revoke` | `deviceGrant` |
+| [`device.redeem`](/auth-plugins/docs/authorized-device/setup#redeem-a-code) | `redeemDevice` | `POST /device/redeem` | `device` |
+| [`device.get`](/auth-plugins/docs/authorized-device/setup#get-the-device) | `getDevice` | `GET /device/get` | `device` |
+| [`device.disconnect`](/auth-plugins/docs/authorized-device/setup#disconnect-the-device) | `disconnectDevice` | `POST /device/disconnect` | `device` |
+
+## Types
+
+| Type | |
+| --- | --- |
+| `typeof auth.$Infer.Device` | With `device`: `id`, `label`, `expiresAt` and your columns |
+| `typeof auth.$Infer.GrantedDevice` | With `deviceGrant`: also `status`, `grantedBy`, `createdAt`, `pairedAt`, `revokedAt` and `revokedBy` |
+
+## Errors
+
+| Code | Status | Cause |
+| --- | --- | --- |
+| `INVALID_DEVICE_CODE` | 400 | The code does not exist, expired, or was already used. Or a user revoked its device |
+| `DEVICE_FORBIDDEN` | 403 | `authorize` did not return `true` for a `grant` or a `list` |
+| `DEVICE_NOT_FOUND` | 404 | The device to revoke does not exist, or `authorize` did not return `true` |
+
+## Schema
+
+Table name: `device`
+
+| Field | Type | Key | Description |
+| --- | --- | --- | --- |
+| `id` | string | Primary | The id of the device |
+| `label` | string | | A name that helps people recognize the device |
+| `grantedBy` | string, optional | Foreign, indexed | The user who granted the device. `null` after you delete that user |
+| `secretHash` | string, optional | Indexed | The hash of the cookie value. `null` until someone pairs the device. The plugin never returns it |
+| `expiresAt` | date | | When the device expires |
+| `createdAt` | date | | When a user granted the device |
+| `pairedAt` | date, optional | | When the device redeemed its code |
+| `revokedAt` | date, optional | | When a user revoked the device, or when it disconnected |
+| `revokedBy` | string, optional | Foreign | The user who revoked the device. `null` if it disconnected, or after you delete that user |
+
+Do not use these names for your own columns. Do not use `code`, `expiresIn`, `status`, `limit` or `offset` either.
+
+To use other names in the database, see [Other names in the database](/auth-plugins/docs/authorized-device/configuration#other-names-in-the-database).
+
+### Create the table manually
+
+These examples contain only the columns of the plugin. Add your own columns to the example that you copy:
+
+```sql tab="SQLite" tab-group="database"
+CREATE TABLE "device" (
+  "id" text NOT NULL PRIMARY KEY,
+  "label" text NOT NULL,
+  "grantedBy" text,
+  "secretHash" text,
+  "expiresAt" date NOT NULL,
+  "createdAt" date NOT NULL,
+  "pairedAt" date,
+  "revokedAt" date,
+  "revokedBy" text,
+  FOREIGN KEY ("grantedBy") REFERENCES "user" ("id") ON DELETE SET NULL,
+  FOREIGN KEY ("revokedBy") REFERENCES "user" ("id") ON DELETE SET NULL
+);
+CREATE INDEX "device_grantedBy_idx" ON "device" ("grantedBy");
+CREATE INDEX "device_secretHash_idx" ON "device" ("secretHash");
+```
+
+```sql tab="PostgreSQL"
+CREATE TABLE "device" (
+  "id" text NOT NULL PRIMARY KEY,
+  "label" text NOT NULL,
+  "grantedBy" text,
+  "secretHash" text,
+  "expiresAt" timestamptz NOT NULL,
+  "createdAt" timestamptz NOT NULL,
+  "pairedAt" timestamptz,
+  "revokedAt" timestamptz,
+  "revokedBy" text,
+  FOREIGN KEY ("grantedBy") REFERENCES "user" ("id") ON DELETE SET NULL,
+  FOREIGN KEY ("revokedBy") REFERENCES "user" ("id") ON DELETE SET NULL
+);
+CREATE INDEX "device_grantedBy_idx" ON "device" ("grantedBy");
+CREATE INDEX "device_secretHash_idx" ON "device" ("secretHash");
+```
+
+```sql tab="MySQL"
+CREATE TABLE `device` (
+  `id` varchar(36) NOT NULL PRIMARY KEY,
+  `label` text NOT NULL,
+  `grantedBy` varchar(36),
+  `secretHash` varchar(255),
+  `expiresAt` timestamp(3) NOT NULL,
+  `createdAt` timestamp(3) NOT NULL,
+  `pairedAt` timestamp(3) NULL,
+  `revokedAt` timestamp(3) NULL,
+  `revokedBy` varchar(36),
+  FOREIGN KEY (`grantedBy`) REFERENCES `user` (`id`) ON DELETE SET NULL,
+  FOREIGN KEY (`revokedBy`) REFERENCES `user` (`id`) ON DELETE SET NULL
+);
+CREATE INDEX `device_grantedBy_idx` ON `device` (`grantedBy`);
+CREATE INDEX `device_secretHash_idx` ON `device` (`secretHash`);
+```
+
+```ts tab="Drizzle (SQLite)"
+export const device = sqliteTable(
+  "device",
+  {
+    id: text("id").primaryKey(),
+    label: text("label").notNull(),
+    grantedBy: text("granted_by").references(() => user.id, { onDelete: "set null" }),
+    secretHash: text("secret_hash"),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    pairedAt: integer("paired_at", { mode: "timestamp_ms" }),
+    revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
+    revokedBy: text("revoked_by").references(() => user.id, { onDelete: "set null" }),
+  },
+  (table) => [
+    index("device_grantedBy_idx").on(table.grantedBy),
+    index("device_secretHash_idx").on(table.secretHash),
+  ],
+);
+```
+
+```ts tab="Drizzle (PostgreSQL)"
+export const device = pgTable(
+  "device",
+  {
+    id: text("id").primaryKey(),
+    label: text("label").notNull(),
+    grantedBy: text("granted_by").references(() => user.id, { onDelete: "set null" }),
+    secretHash: text("secret_hash"),
+    expiresAt: timestamp("expires_at").notNull(),
+    createdAt: timestamp("created_at").notNull(),
+    pairedAt: timestamp("paired_at"),
+    revokedAt: timestamp("revoked_at"),
+    revokedBy: text("revoked_by").references(() => user.id, { onDelete: "set null" }),
+  },
+  (table) => [
+    index("device_grantedBy_idx").on(table.grantedBy),
+    index("device_secretHash_idx").on(table.secretHash),
+  ],
+);
+```
+
+```ts tab="Drizzle (MySQL)"
+export const device = mysqlTable(
+  "device",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    label: text("label").notNull(),
+    grantedBy: varchar("granted_by", { length: 36 }).references(() => user.id, {
+      onDelete: "set null",
+    }),
+    secretHash: varchar("secret_hash", { length: 255 }),
+    expiresAt: timestamp("expires_at", { fsp: 3 }).notNull(),
+    createdAt: timestamp("created_at", { fsp: 3 }).notNull(),
+    pairedAt: timestamp("paired_at", { fsp: 3 }),
+    revokedAt: timestamp("revoked_at", { fsp: 3 }),
+    revokedBy: varchar("revoked_by", { length: 36 }).references(() => user.id, {
+      onDelete: "set null",
+    }),
+  },
+  (table) => [
+    index("device_grantedBy_idx").on(table.grantedBy),
+    index("device_secretHash_idx").on(table.secretHash),
+  ],
+);
+```
+
+```prisma tab="Prisma"
+model Device {
+  id            String    @id
+  label         String
+  grantedBy     String?
+  grantedByUser User?     @relation("grantedBy", fields: [grantedBy], references: [id], onDelete: SetNull)
+  secretHash    String?
+  expiresAt     DateTime
+  createdAt     DateTime
+  pairedAt      DateTime?
+  revokedAt     DateTime?
+  revokedBy     String?
+  revokedByUser User?     @relation("revokedBy", fields: [revokedBy], references: [id], onDelete: SetNull)
+
+  @@index([grantedBy])
+  @@index([secretHash])
+  @@map("device")
+}
+
+model User {
+  // ...the fields you have
+  grantedDevices Device[] @relation("grantedBy")
+  revokedDevices Device[] @relation("revokedBy")
+}
+```

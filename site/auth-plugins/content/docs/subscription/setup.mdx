@@ -1,0 +1,290 @@
+---
+title: Setup and usage
+description: Add the plugin, and use each method to read, cancel, resume, create, update and list subscriptions.
+icon: Rocket
+---
+
+## Setup
+
+The plugin needs the global `Temporal`. [Check that your runtime has it](/auth-plugins/docs/subscription#runtime-support).
+
+### 1. Define your tiers
+
+Write each tier as a function that returns the data that your app needs about it:
+
+```ts title="tiers.ts"
+export const tiers = {
+  Free: () => ({ price: 0, limit: 15 }),
+  Pro: () => ({ price: 75, limit: 900 }),
+};
+```
+
+That is all you write. Your editor now knows every plan by name and what comes with it, and when you add a new one, it shows you each rule that still has to decide what that plan can do.
+
+The trick is called a tagged enum. [Read more about it](https://d4ario0.github.io/cerojs/docs/tagged-everything/#taggedenum-when-it-is-only-data).
+
+### 2. Add the plugin to your auth config
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { subscription } from "@d4ario0/auth-plugins/subscription"; // [!code highlight]
+import { tiers } from "./tiers";
+
+export const auth = betterAuth({
+  // ...your options
+  plugins: [
+    subscription({ // [!code highlight]
+      tiers, // [!code highlight]
+      default: "Free", // [!code highlight]
+      timeZone: "Europe/Madrid", // [!code highlight]
+    }), // [!code highlight]
+  ],
+});
+
+export type Tier = typeof auth.$Infer.Tier;
+```
+
+Each subscription belongs to a user. If it must belong to an organization, set [`references`](/auth-plugins/docs/subscription/configuration#references) before you migrate the database.
+
+### 3. Migrate the database
+
+The plugin adds one table, [`subscription`](/auth-plugins/docs/subscription/reference#schema). How you create it depends on how Better Auth connects to your database.
+
+**With a direct connection,** `migrate` creates the table:
+
+```npm
+npx auth migrate
+```
+
+**With Drizzle or Prisma,** `generate` adds the table to your schema file. Then run the migration with Drizzle or Prisma:
+
+```npm
+npx auth generate
+```
+
+To create the table yourself, copy the SQL, Drizzle or Prisma version from the [schema](/auth-plugins/docs/subscription/reference#create-the-table-manually).
+
+### 4. Add the client plugin
+
+Give it the same `tiers` as the server:
+
+```ts title="auth-client.ts"
+import { createAuthClient } from "better-auth/client";
+import { subscriptionClient } from "@d4ario0/auth-plugins/subscription/client"; // [!code highlight]
+import { tiers } from "./tiers";
+
+export const authClient = createAuthClient({
+  plugins: [subscriptionClient({ tiers })], // [!code highlight]
+});
+```
+
+<Callout type="warn">
+  The browser bundle includes `tiers.ts`. Do not put secrets in it.
+</Callout>
+
+## Usage
+
+The customer calls these methods, from the client or through your server. They need a session:
+
+- [Get the subscription](#get-the-subscription)
+- [Cancel the subscription](#cancel-the-subscription)
+- [Resume the subscription](#resume-the-subscription)
+
+Only your server can call these methods. They have no endpoint:
+
+- [Create a subscription](#create-a-subscription)
+- [Update a subscription](#update-a-subscription)
+- [List subscriptions](#list-subscriptions)
+
+<Callout type="warn">
+  The server methods do not check who calls them, or if the customer paid. If you call them from an admin page, check the permissions of the user yourself.
+</Callout>
+
+### Get the subscription
+
+Returns the subscription of the signed-in user, with its tier.
+
+**Endpoint:** `GET /subscription/get`
+
+```ts tab="Client" tab-group="side"
+const { data, error } = await authClient.subscription.get();
+```
+
+```ts tab="Server"
+const data = await auth.api.getSubscription({ headers: request.headers });
+```
+
+#### Result
+
+| Field | |
+| --- | --- |
+| `tier` | The tier, with its data and [`match`](/auth-plugins/docs/subscription/tiers) |
+| `referenceId` | The id of the user or organization |
+| `status` | `Active`, `ActionRequired` or `Cancelled` |
+| `modality` | The billing cycle: `weekly`, `monthly` or `yearly` |
+| `startsAt` | When the subscription started |
+| `endsAt` | When the paid period ends. `null` if it never ends |
+| `nextBillingDate` | When the next charge is due |
+| `autorenew` | If the subscription renews at `endsAt` |
+| `externalId`, `paymentProvider` | The id of the subscription at the payment provider, and the name of the provider |
+| [Your columns](/auth-plugins/docs/subscription/configuration#schema) | The data that you store about each subscription |
+
+The state of the subscription decides the `tier`:
+
+| State | `tier` |
+| --- | --- |
+| The customer has no subscription | The `default` tier. `autorenew` is `false`, and every other field except `referenceId` is `null` |
+| `endsAt` is in the future, or is `null` | The stored tier |
+| `endsAt` is in the past, and `autorenew` is `false` | The `default` tier. The other fields keep their stored values |
+| `endsAt` is in the past, and `autorenew` is `true` | The stored tier, because the renewal is late |
+| The stored tier is not in `tiers` | None. The error is `UNKNOWN_TIER` |
+
+`status` does not change the tier. This method never writes to the database.
+
+For example, this route checks a limit:
+
+```ts title="issue.ts"
+import { auth } from "./auth";
+
+export async function issue(request: Request, issued: number) {
+  const { tier } = await auth.api.getSubscription({ headers: request.headers });
+  const limit = tier.match({
+    Free: (free) => free.limit,
+    Pro: (pro) => pro.limit,
+  });
+  if (issued >= limit) return new Response("Upgrade to issue more", { status: 402 });
+  return new Response("Issued");
+}
+```
+
+[Tiers and rules](/auth-plugins/docs/subscription/tiers) explains `match`. On the client, use the tier only to choose what to show. Always check it on the server too.
+
+### Cancel the subscription
+
+Stops the renewal. The customer keeps the tier until `endsAt`.
+
+**Endpoint:** `POST /subscription/cancel`
+
+```ts tab="Client" tab-group="side"
+const { data, error } = await authClient.subscription.cancel();
+```
+
+```ts tab="Server"
+const data = await auth.api.cancelSubscription({ headers: request.headers });
+```
+
+#### Result
+
+`{ success: true }`. If `autorenew` is already `false`, the result is the same, and nothing changes. There is one exception: a subscription that [the provider stopped charging](/auth-plugins/docs/subscription/webhooks#when-the-provider-has-stopped-charging).
+
+If there is no row, the error is `SUBSCRIPTION_NOT_FOUND`.
+
+To cancel at your payment provider too, configure [`providers`](/auth-plugins/docs/subscription/configuration#providers).
+
+### Resume the subscription
+
+Undoes the cancellation. It works only before `endsAt`.
+
+**Endpoint:** `POST /subscription/resume`
+
+```ts tab="Client" tab-group="side"
+const { data, error } = await authClient.subscription.resume();
+```
+
+```ts tab="Server"
+const data = await auth.api.resumeSubscription({ headers: request.headers });
+```
+
+#### Result
+
+`{ success: true }`, or one of these errors:
+
+| Error | Cause |
+| --- | --- |
+| `SUBSCRIPTION_NOT_FOUND` | There is no row |
+| `SUBSCRIPTION_ENDED` | The subscription ended. The customer must subscribe again |
+| `RESUME_NOT_SUPPORTED` | The subscription has no `paymentProvider`, or its provider has no [`resume` function](/auth-plugins/docs/subscription/configuration#providers) |
+
+### Create a subscription
+
+Puts a customer on a tier. In production, call it from the [webhook of your payment provider](/auth-plugins/docs/subscription/webhooks).
+
+**Server only**
+
+```ts
+await auth.api.createSubscription({
+  body: {
+    referenceId: userId,
+    tier: "Pro",
+    modality: "monthly",
+  },
+});
+```
+
+| Field | |
+| --- | --- |
+| `referenceId` | Required. The id of the user. With `references: "organization"`, the id of the organization |
+| `tier` | Required. The name of the tier |
+| `modality` | Required. `weekly`, `monthly` or `yearly` |
+| `startsAt` | Default: now |
+| `endsAt` | Default: the end of the current billing cycle. If `startsAt` is in the future, the end of the first cycle. Send `null` if it never ends |
+| `nextBillingDate` | Default: the value of `endsAt` |
+| `status` | Default: `Active` |
+| `autorenew` | Default: `true` |
+| `externalId`, `paymentProvider` | Default: `null`. The provider must be one of your [`providers`](/auth-plugins/docs/subscription/configuration#providers) |
+| [Your columns](/auth-plugins/docs/subscription/configuration#schema) | The data that you store about each subscription |
+
+#### Result
+
+`{ success: true }`. Each customer has one row at most. If there is a row already, the error is `SUBSCRIPTION_EXISTS`, unless [`createDefault`](/auth-plugins/docs/subscription/configuration#createdefault) stored it.
+
+The row stays in the database after a subscription ends. If the customer subscribes again, use `updateSubscription`.
+
+### Update a subscription
+
+Changes the fields that you send.
+
+**Server only**
+
+```ts
+await auth.api.updateSubscription({
+  body: { referenceId: userId, status: "ActionRequired" },
+});
+```
+
+| Field | |
+| --- | --- |
+| `referenceId` | Required. The id of the user or organization |
+| All the other fields of [Create a subscription](#create-a-subscription) | The new values |
+
+#### Result
+
+`{ success: true }`. If there is no row, the error is `SUBSCRIPTION_NOT_FOUND`.
+
+This method calculates nothing. For example, if you change `modality`, `endsAt` stays the same until you send a new one.
+
+### List subscriptions
+
+Returns the rows that match every filter, sorted by `nextBillingDate`.
+
+**Server only**
+
+```ts
+const rows = await auth.api.listSubscriptions({
+  query: { status: "ActionRequired", endsAt: { before: new Date() } },
+});
+```
+
+| Field | |
+| --- | --- |
+| `referenceId`, `externalId`, `paymentProvider`, `tier`, `status`, `autorenew` | Rows with exactly this value |
+| `startsAt`, `endsAt`, `nextBillingDate` | Rows with a date in the range `{ after, before }`. Send one or both. The range includes `after` and does not include `before` |
+| [Your columns](/auth-plugins/docs/subscription/configuration#schema) | Rows with exactly this value |
+| `limit` | The maximum number of rows. Default: `100` |
+| `offset` | The number of rows to skip. Default: `0` |
+
+#### Result
+
+An array of [rows of the table](/auth-plugins/docs/subscription/reference#schema). In a row, `tier` is the name of the tier. To get a tier with `match`, use [`defineTiers`](/auth-plugins/docs/subscription/reference#helpers).
+
+A date range never matches a row whose date is `null`.

@@ -1,0 +1,413 @@
+---
+title: Configuration
+description: Each option of the subscription plugin, with examples.
+icon: Settings
+---
+
+Only [`tiers`](#tiers) and [`default`](#default) are required. The examples on this page show only the option that they explain.
+
+## tiers
+
+Required. An object with one function for each tier. The function returns the data that your app needs about the tier:
+
+```ts title="auth.ts"
+subscription({
+  tiers: {
+    Free: () => ({ price: 0, limit: 15 }),
+    Pro: () => ({ price: 75, limit: 900 }),
+  },
+  // ...
+});
+```
+
+The client plugin needs the same object, so most apps put it in its own file. [Tiers and rules](/auth-plugins/docs/subscription/tiers) explains how to use the tiers.
+
+A tier cannot be called `from`, `is` or `variants`. A field of a tier cannot be called `_tag` or `match`.
+
+## default
+
+Required. The name of the tier for a customer without a subscription, or with a subscription that ended:
+
+```ts title="auth.ts"
+subscription({
+  default: "Free",
+  // ...
+});
+```
+
+## timeZone
+
+The IANA time zone in which billing days start and end. Default: `"UTC"`, and not the time zone of the server. If it is not valid, the server does not start:
+
+```ts title="auth.ts"
+subscription({
+  timeZone: "Europe/Madrid",
+  // ...
+});
+```
+
+TypeScript only accepts the names of time zones. If yours comes from an environment variable, use `process.env.BILLING_TIME_ZONE as TimezoneName`. The package exports that type.
+
+## references
+
+Who owns a subscription: `"user"` or `"organization"`. Default: `"user"`.
+
+```ts title="auth.ts"
+subscription({
+  references: "organization",
+  // ...
+});
+```
+
+Set it before you migrate the database, because it decides which table `referenceId` points to. All the subscriptions of an app have the same type of owner.
+
+`"organization"` needs Better Auth's organization plugin, with or without [the extras in this package](/auth-plugins/docs/organization). Then:
+
+- `getSubscription` returns the subscription of the active organization. Every member can read it.
+- Only members with a role in [`cancelRoles`](#cancelroles) can cancel or resume.
+
+## cancelRoles
+
+The organization roles that can cancel and resume. Default: `["owner"]`. It applies only with `references: "organization"`.
+
+```ts title="auth.ts"
+subscription({
+  references: "organization",
+  cancelRoles: ["owner", "admin"],
+  // ...
+});
+```
+
+## createDefault
+
+Stores a row for each new customer. Default: `false`, so a customer has no row until they subscribe.
+
+```ts title="auth.ts"
+subscription({
+  createDefault: true,
+  // ...
+});
+```
+
+The plugin then stores a subscription on the `default` tier when a user is created. With `references: "organization"`, it does so when an organization is created instead.
+
+Use it if you want free customers to appear in `listSubscriptions`, to have values in [your own columns](#schema), or to run your [`beforeCreate` and `afterCreate` hooks](#hooks).
+
+- The subscription never ends and never renews: `endsAt` and `nextBillingDate` are `null`, and `autorenew` is `false`.
+- `modality` is `monthly`, because the column needs a value. It has no effect until the customer pays.
+- If one of your columns is required and has no `defaultValue`, pass a function that returns its value. It receives the new user or organization: `createDefault: (user) => ({ seats: 1 })`.
+- If the row cannot be stored, the plugin logs the error and the sign-up still succeeds. The customer is on the `default` tier anyway.
+- Customers who existed before you set the option do not get a row.
+
+When the customer pays, call `createSubscription` as usual. It replaces the default row, calculates the dates, and keeps the values of your own columns unless you send new ones.
+
+You can also call `updateSubscription`, but it does not calculate dates. To move a default row to another tier, you have to send `endsAt`, or the request fails with `MISSING_ENDS_AT`. Send `endsAt: null` only if the subscription never ends.
+
+## providers
+
+Your payment providers. The key is the name that you store in `paymentProvider`:
+
+```ts title="auth.ts"
+subscription({
+  providers: {
+    acme: {
+      cancel: ({ externalId }) => acme.cancelAtPeriodEnd(externalId),
+      resume: ({ externalId }) => acme.undoCancel(externalId),
+    },
+  },
+  // ...
+});
+```
+
+| Function | |
+| --- | --- |
+| `cancel` | Required. Stops the renewal at the provider. Use `cancel: false` if you start every charge yourself |
+| `resume` | Undoes `cancel`. Without it, customers of this provider cannot resume |
+
+[Payment webhooks](/auth-plugins/docs/subscription/webhooks#configure-your-providers) explains what the functions receive, and has complete code for Stripe and Polar. For `cancel: false`, see [Charge saved cards yourself](/auth-plugins/docs/subscription/cron).
+
+## schema
+
+Your own columns in the `subscription` table. Define them in `additionalFields`, in the format of Better Auth's [additional fields](https://better-auth.com/docs/concepts/database#extending-core-schema):
+
+```ts title="auth.ts"
+subscription({
+  schema: {
+    subscription: {
+      additionalFields: {
+        // It is 1 if you do not send it.
+        seats: { type: "number", defaultValue: 1 },
+        // The type is a list, so any other value is a type error.
+        channel: { type: ["web", "sales"], defaultValue: "web" },
+        // `getSubscription` does not return it.
+        discountCode: { type: "string", required: false, returned: false },
+      },
+    },
+  },
+  // ...
+});
+```
+
+Then [run the migration again](/auth-plugins/docs/subscription/setup#3-migrate-the-database).
+
+You can now write your columns with `createSubscription` and `updateSubscription`, filter by them in `listSubscriptions`, and read them in `getSubscription` and in the hooks.
+
+### Types on the client
+
+To have the types of your columns on the client, give the same `schema` to the client plugin. It changes only the types:
+
+```ts title="auth-client.ts"
+subscriptionClient({
+  tiers,
+  schema: {
+    subscription: {
+      additionalFields: {
+        seats: { type: "number", defaultValue: 1 },
+        channel: { type: ["web", "sales"], defaultValue: "web" },
+      },
+    },
+  },
+});
+```
+
+### Rules for the columns
+
+A column cannot have the name of a [field of the plugin](/auth-plugins/docs/subscription/reference#schema), or be named `limit` or `offset`, which are options of `listSubscriptions`. The server fails to start if it does.
+
+| Option of a column | What it does |
+| --- | --- |
+| `required` | `true` by default: `createSubscription` requires a value, unless the column has a `defaultValue` |
+| `returned: false` | `getSubscription` does not return the column, so it never reaches the browser. `listSubscriptions` and the hooks still return it |
+| `validator`, `references`, `index`, `unique` | The same as in Better Auth |
+| `input` | Has no effect, because only your server can write a subscription |
+
+In `getSubscription`, the type of each column includes `null`, because a customer without a subscription has no values.
+
+### Other names in the database
+
+`modelName` changes the name of the table, and `fields` changes the names of its columns:
+
+```ts title="auth.ts"
+subscription({
+  schema: {
+    subscription: {
+      modelName: "plan", // the table is called `plan`
+      fields: { referenceId: "owner_id" }, // and this column `owner_id`
+    },
+  },
+  // ...
+});
+```
+
+These names change only in the database. In your code, you still write `referenceId`.
+
+## Customer notifications
+
+Three options tell a customer what happened to their subscription, for example by email. Use only the ones that you need:
+
+| Option | When the plugin calls it |
+| --- | --- |
+| `onSubscriptionConfirmation` | The customer gets a paid tier, for the first time or after their subscription ended |
+| `onSubscriptionNotice` | Something changes in their subscription. `type` says what |
+| `onSubscriptionCancellation` | The subscription stops renewing. The customer keeps the tier until `endsAt` |
+
+```ts title="auth.ts"
+subscription({
+  onSubscriptionConfirmation: async ({ email, tier }) => {
+    const text = tier.match({
+      Free: () => "Welcome",
+      Pro: (pro) => `You can now create ${pro.limit} documents a month`,
+    });
+    await sendEmail(email, `Welcome to ${tier._tag}`, text);
+  },
+  onSubscriptionNotice: async ({ email, tier, type }) => {
+    const subject = {
+      "tier-changed": `You are now on ${tier._tag}`,
+      "payment-failed": "Your card was declined",
+      "resumed": `Your ${tier._tag} plan will renew`,
+      "ended": `Your ${tier._tag} plan has ended`,
+    }[type];
+    await sendEmail(email, subject);
+  },
+  onSubscriptionCancellation: async ({ email, tier, subscription }) => {
+    const until = subscription.endsAt?.toLocaleDateString("en", { timeZone: "Europe/Madrid" });
+    await sendEmail(email, `You keep ${tier._tag} until ${until}`);
+  },
+  // ...
+});
+```
+
+Every handler receives:
+
+| | |
+| --- | --- |
+| `user` | The user to notify |
+| `email` | The email address of that user |
+| `tier` | The tier, with its fields and `match` |
+| `subscription` | The stored row, with dates such as `endsAt` |
+
+`onSubscriptionNotice` also receives `type`:
+
+| `type` | What happened |
+| --- | --- |
+| `tier-changed` | The customer moved to another tier, including back to the `default` tier |
+| `payment-failed` | `status` changed to `ActionRequired`, and the customer still has the tier |
+| `resumed` | The customer undid the cancellation |
+| `ended` | You saved that the paid subscription has ended. `tier` is the tier they had |
+
+- **Who is notified:** the user. With `references: "organization"`, the handler is called once for each member with a role in `cancelRoles`.
+- **What does not call a handler:** a renewal, the same webhook received again, and the rows stored by `createDefault`.
+- **If a handler throws,** the plugin logs the error. The change stays stored, and the webhook succeeds.
+- **To avoid waiting for your email provider,** configure Better Auth's `advanced.backgroundTasks`.
+
+To stop a change, or to replace its values, use [`hooks`](#hooks) instead.
+
+<Callout type="warn">
+  Nothing runs at the moment a cancelled subscription reaches `endsAt`. The `ended` notice is sent when your webhook or cron job saves `status: "Cancelled"`.
+</Callout>
+
+## hooks
+
+Functions that run before or after a subscription is created, updated, cancelled or resumed. They run for every call to the plugin: from a webhook, a cron job, an admin page or the client.
+
+```ts title="auth.ts"
+subscription({
+  hooks: {
+    afterUpdate: async ({ subscription, previous }) => {
+      if (subscription.tier !== previous.tier)
+        await track(subscription.referenceId, `${previous.tier} to ${subscription.tier}`);
+    },
+    afterCancel: async ({ subscription, user }) => {
+      await track(user.id, `cancelled ${subscription.tier}`);
+    },
+  },
+  // ...
+});
+```
+
+| Hook | Receives | When it runs |
+| --- | --- | --- |
+| `beforeCreate` | `subscription` | Before `createSubscription` stores the row |
+| `afterCreate` | `subscription` | After `createSubscription` stores the row |
+| `beforeUpdate` | `subscription`, `changes` | Before `updateSubscription` stores the changes. `subscription` is the current row |
+| `afterUpdate` | `subscription`, `previous` | After `updateSubscription` stores the changes. `previous` is the row before them |
+| `beforeCancel` | `subscription`, `user` | In `cancelSubscription`, before the payment provider is called |
+| `afterCancel` | `subscription`, `user` | After `cancelSubscription` stores the change |
+| `beforeResume` | `subscription`, `user` | In `resumeSubscription`, before the payment provider is called |
+| `afterResume` | `subscription`, `user` | After `resumeSubscription` stores the change |
+
+In this example, `track` is a function that you write. To send emails to the customer, use the [notification options](#customer-notifications).
+
+In every hook, `subscription` is the row of the database, so `subscription.tier` is the name of the tier and has no `match`.
+
+Every hook receives `ctx` as its second argument. It is the same context as in Better Auth's [database hooks](https://better-auth.com/docs/concepts/database#database-hooks).
+
+<Callout>
+  No hook runs when a cancelled subscription reaches `endsAt`. The customer goes back to the `default` tier the next time you read the subscription, and nothing is written to the database.
+</Callout>
+
+### Stop a change
+
+Throw an error in a `before` hook. Nothing is stored. To choose the response, throw an `APIError` from `better-auth/api`.
+
+An error in an `after` hook also fails the request, but the change is already stored. If an error in your `after` hook should not fail the request, catch it.
+
+### Replace the values of a change
+
+Return an object with `data` from `beforeCreate` or `beforeUpdate`. Its fields replace the ones that were sent: `return { data: { status: "ActionRequired" } }`.
+
+### Example: check the payment first
+
+This example stores a paid tier only if the payment provider says that the customer paid. The hook receives the name of the tier, so it uses `defineTiers` to create the tier and `match` to know if it is free:
+
+```ts title="auth-with-check.ts"
+import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
+import { defineTiers, subscription } from "@d4ario0/auth-plugins/subscription";
+import { cancel, isPaid } from "./provider";
+import { tiers } from "./tiers";
+
+const makeTier = defineTiers(tiers);
+
+const isFree = (name: string) =>
+  makeTier(name)?.match({
+    Free: () => true,
+    Pro: () => false,
+  });
+
+async function checkPayment(tier: string, externalId: string | null) {
+  if (isFree(tier)) return;
+  if (!externalId || !(await isPaid(externalId)))
+    throw new APIError("PAYMENT_REQUIRED", { code: "NOT_PAID", message: "It is not paid yet." });
+}
+
+export const auth = betterAuth({
+  plugins: [
+    subscription({
+      default: "Free",
+      timeZone: "Europe/Madrid",
+      tiers,
+      providers: { acme: { cancel: ({ externalId }) => cancel(externalId) } },
+      hooks: {
+        beforeCreate: ({ subscription }) => checkPayment(subscription.tier, subscription.externalId),
+        beforeUpdate: async ({ subscription, changes }) => {
+          // Only when the tier changes, not on every update.
+          if (changes.tier && changes.tier !== subscription.tier)
+            await checkPayment(changes.tier, changes.externalId ?? subscription.externalId);
+        },
+      },
+    }),
+  ],
+});
+```
+
+If the provider is unavailable, `isPaid` throws and nothing is stored. The request waits until the hook finishes, so set a timeout on your calls to the provider.
+
+### Example: read Better Auth's tables
+
+`ctx.context.adapter` reads and writes the tables of Better Auth, with any database. This example rejects a change to a tier that allows fewer members than the organization has:
+
+```ts title="auth-with-members.ts"
+import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
+import { organization } from "better-auth/plugins";
+import { defineTiers, subscription } from "@d4ario0/auth-plugins/subscription";
+import { tiers } from "./tiers";
+
+const makeTier = defineTiers(tiers);
+
+const maxMembers = (name: string) =>
+  makeTier(name)?.match({
+    Free: () => 1,
+    Pro: () => 10,
+  }) ?? 0;
+
+export const auth = betterAuth({
+  plugins: [
+    organization(),
+    subscription({
+      references: "organization",
+      default: "Free",
+      timeZone: "Europe/Madrid",
+      tiers,
+      hooks: {
+        beforeUpdate: async ({ subscription, changes }, ctx) => {
+          if (!changes.tier) return;
+          const members = await ctx.context.adapter.count({
+            model: "member",
+            where: [{ field: "organizationId", value: subscription.referenceId }],
+          });
+          if (members > maxMembers(changes.tier))
+            throw new APIError("BAD_REQUEST", { message: "Remove some members first." });
+        },
+      },
+    }),
+  ],
+});
+```
+
+`ctx.headers` contains the headers of the request. When you call `createSubscription` or `updateSubscription` from your server, pass `headers` if your hooks need them.
+
+<Callout>
+  Do not use a hook to cancel at your payment provider. Use the `cancel` function in [`providers`](/auth-plugins/docs/subscription/webhooks#configure-your-providers), which runs after `beforeCancel`.
+</Callout>
