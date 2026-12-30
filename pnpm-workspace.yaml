@@ -1,0 +1,8 @@
+# Only pnpm settings: this repo is a single package.
+storeDir: ${HOME}/.pnpm-store
+allowBuilds:
+  esbuild: true
+  workerd: true
+  # Only `prisma generate` runs, in the tests, and it needs no engine.
+  "@prisma/engines": false
+  prisma: false

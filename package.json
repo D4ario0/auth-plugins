@@ -1,0 +1,114 @@
+{
+  "name": "@d4ario0/auth-plugins",
+  "version": "1.0.0",
+  "description": "Better Auth plugins: organizations without the rough edges, and typed subscription tiers without a payment provider.",
+  "license": "MIT",
+  "author": {
+    "name": "D4ario0",
+    "email": "alexgarciat00@gmail.com",
+    "url": "https://github.com/D4ario0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/D4ario0/auth-plugins.git"
+  },
+  "homepage": "https://d4ario0.github.io/auth-plugins/",
+  "files": [
+    "dist",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./organization": {
+      "types": "./dist/organization/index.d.ts",
+      "default": "./dist/organization/index.js"
+    },
+    "./organization/client": {
+      "types": "./dist/organization/client.d.ts",
+      "default": "./dist/organization/client.js"
+    },
+    "./subscription": {
+      "types": "./dist/subscription/index.d.ts",
+      "default": "./dist/subscription/index.js"
+    },
+    "./subscription/client": {
+      "types": "./dist/subscription/client.d.ts",
+      "default": "./dist/subscription/client.js"
+    },
+    "./authorized-device": {
+      "types": "./dist/authorized-device/index.d.ts",
+      "default": "./dist/authorized-device/index.js"
+    },
+    "./authorized-device/client": {
+      "types": "./dist/authorized-device/client.d.ts",
+      "default": "./dist/authorized-device/client.js"
+    },
+    "./durable-object": {
+      "types": "./dist/durable-object.d.ts",
+      "default": "./dist/durable-object.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "vp pack",
+    "test": "vp test run",
+    "typecheck": "tsc && tsc -p test/workerd",
+    "lint": "vp lint src test",
+    "lint:fix": "vp lint src test --fix",
+    "format": "vp fmt --write src test",
+    "format:check": "vp fmt --check src test",
+    "changeset": "changeset",
+    "release": "pnpm build && changeset publish"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@changesets/changelog-github": "^2.0.1",
+    "@changesets/cli": "^3.2.0",
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@cloudflare/workers-types": "^5.20261019.1",
+    "@electric-sql/pglite": "^0.6.4",
+    "@oselvar/kysely-cloudflare": "^0.2.1",
+    "@prisma/client": "7.10.1",
+    "@types/node": "^26.2.0",
+    "better-auth": "1.7.32",
+    "countries-and-timezones": "^3.13.0",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "kysely": "^0.29.10",
+    "mysql2": "^3.27.0",
+    "pglite-prisma-adapter": "^0.7.2",
+    "prisma": "7.10.1",
+    "typescript": "^7.1.2",
+    "vite-plus": "1.12.0"
+  },
+  "peerDependencies": {
+    "@cloudflare/workers-types": "^5.20261019.1",
+    "better-auth": "~1.7.28"
+  },
+  "peerDependenciesMeta": {
+    "@cloudflare/workers-types": {
+      "optional": true
+    }
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.31.0",
+      "onFail": "download"
+    }
+  },
+  "packageManager": "pnpm@12.31.0"
+}
