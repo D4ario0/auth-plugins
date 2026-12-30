@@ -1,7 +1,7 @@
 {
   "name": "@d4ario0/auth-plugins",
   "version": "1.0.0",
-  "description": "Better Auth plugins: organizations without the rough edges, and typed subscription tiers without a payment provider.",
+  "description": "Better Auth plugins: organizations that remember the last one, typed subscriptions for any payment provider, paired devices, and Durable Object storage.",
   "license": "MIT",
   "author": {
     "name": "D4ario0",
