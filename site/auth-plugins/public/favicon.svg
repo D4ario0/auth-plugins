@@ -1,4 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-  <style>path { stroke: #0f766e } @media (prefers-color-scheme: dark) { path { stroke: #5eead4 } }</style>
-  <path d="M11 4v6M21 4v6M7 10h18v5a9 9 0 0 1-18 0zM16 24v5" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    .tile { fill: #0a0a0a } .plug { fill: #fff }
+    @media (prefers-color-scheme: dark) { .tile { fill: #fff } .plug { fill: #0a0a0a } }
+  </style>
+  <rect class="tile" width="32" height="32" rx="7" />
+  <!-- A plug, with the keyhole of a lock. -->
+  <path class="plug" d="M9 5.5a2 2 0 0 1 4 0V10h6V5.5a2 2 0 0 1 4 0V10h1.5A1.5 1.5 0 0 1 26 11.5V15a10 10 0 0 1-8 9.8V28a2 2 0 0 1-4 0v-3.2A10 10 0 0 1 6 15v-3.5A1.5 1.5 0 0 1 7.5 10H9z" />
+  <path class="tile" d="M16 12.5a2.6 2.6 0 0 1 1.4 4.8l.8 3.2h-4.4l.8-3.2a2.6 2.6 0 0 1 1.4-4.8z" />
 </svg>
