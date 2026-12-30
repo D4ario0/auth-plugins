@@ -1,6 +1,6 @@
 {
   "name": "@d4ario0/auth-plugins",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Better Auth plugins: organizations that remember the last one, typed subscriptions for any payment provider, paired devices, and Durable Object storage.",
   "license": "MIT",
   "author": {
